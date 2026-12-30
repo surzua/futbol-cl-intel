@@ -247,3 +247,14 @@ class TestAjusteYPrediccionDixonColes:
         )
         assert pred_fallback.lambda_h_base > 0.0
         assert pred_fallback.lambda_a_base > 0.0
+
+    def test_rho_se_acota_automaticamente_en_cruces_muy_desbalanceados(self) -> None:
+        partidos = _generar_liga_sintetica(seed=11, n_vueltas=2)
+        modelo = DixonColesModel().fit(partidos)
+        # Forzar escenario extremo donde 1 + lambda_h * rho < 0 si no se acota rho
+        modelo.rho = -0.35
+        modelo.ataque["Colo-Colo"] = 1.4
+        modelo.defensa["Huachipato"] = -1.0
+
+        dist = modelo.predict_poisson("Colo-Colo", "Huachipato")
+        assert math.isclose(sum(dist.probs_1x2), 1.0, abs_tol=1e-12)

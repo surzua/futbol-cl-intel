@@ -336,7 +336,15 @@ _CLUBES_BASE: tuple[ClubInfo, ...] = (
         ciudad="Valparaíso",
         altitud_m=60,
         superficie=SuperficieEstadio.NATURAL,
-        aliases=("Santiago Wanderers", "S. Wanderers", "Wanderers", "Caturros", "Decano"),
+        aliases=(
+            "Santiago Wanderers",
+            "S. Wanderers",
+            "Unión Wanderers",
+            "Union Wanderers",
+            "Wanderers",
+            "Caturros",
+            "Decano",
+        ),
     ),
     ClubInfo(
         team_id="u_de_concepcion",

@@ -90,6 +90,20 @@ def _a_timestamp_dias(valor: date | datetime) -> float:
     return dt.timestamp() / 86400.0
 
 
+def _acotar_rho_factible(lambda_h: float, lambda_a: float, rho: float) -> float:
+    """Acota `rho` al intervalo factible de Dixon-Coles para `(lambda_h, lambda_a)`.
+
+    Garantiza que los 4 factores de corrección (0-0, 1-0, 0-1, 1-1) sean
+    estrictamente positivos incluso en cruces muy desbalanceados.
+    """
+    margen = 1e-6
+    rho_min = max(-1.0 / lambda_h, -1.0 / lambda_a) + margen
+    rho_max = min(1.0 / (lambda_h * lambda_a), 1.0) - margen
+    if rho_min >= rho_max:
+        return 0.0
+    return min(max(rho, rho_min), rho_max)
+
+
 def _resolver_factores_partido(partido: PartidoHistorico) -> tuple[bool, bool]:
     """Obtiene `(altitud_alta, superficie_sintetica)` usando el partido o el catálogo chileno."""
     alt = partido.altitud_alta
@@ -486,10 +500,14 @@ class DixonColesModel:
 
         log_lam_a = self.mu_0 + att_a - def_h
 
+        lambda_h = math.exp(log_lam_h)
+        lambda_a = math.exp(log_lam_a)
+        rho_factible = _acotar_rho_factible(lambda_h, lambda_a, self.rho)
+
         return DixonColesPrediction(
-            lambda_h_base=math.exp(log_lam_h),
-            lambda_a_base=math.exp(log_lam_a),
-            rho=self.rho,
+            lambda_h_base=lambda_h,
+            lambda_a_base=lambda_a,
+            rho=rho_factible,
         )
 
     def predict_poisson(

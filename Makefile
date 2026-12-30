@@ -1,4 +1,4 @@
-.PHONY: sync test lint format check clean
+.PHONY: sync test lint format check benchmark clean
 
 sync:
 	uv sync
@@ -15,6 +15,9 @@ format:
 	uv run ruff check --fix src tests
 
 check: lint test
+
+benchmark:
+	uv run python -m evaluacion.validacion --seasons 2022 2023 2024 2025 2026 --min-train 240 --retrain-days 7
 
 clean:
 	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage
