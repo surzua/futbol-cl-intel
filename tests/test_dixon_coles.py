@@ -1,0 +1,249 @@
+"""Pruebas unitarias para el modelo baseline Dixon-Coles con decaimiento temporal."""
+
+import math
+from datetime import date, timedelta
+
+import numpy as np
+import pytest
+
+from evaluacion.metricas import log_loss_1x2, resultado_desde_goles
+from modelo.ajuste import ajustar_tasas, calcular_matriz_poisson
+from modelo.dixon_coles import DixonColesModel, PartidoHistorico
+
+
+def _generar_liga_sintetica(
+    *,
+    seed: int = 42,
+    n_vueltas: int = 8,
+    home_adv: float = 0.30,
+    rho: float = -0.10,
+    theta_altitud: float = 0.0,
+) -> list[PartidoHistorico]:
+    """Genera partidos sintéticos desde un modelo Dixon-Coles conocido."""
+    rng = np.random.default_rng(seed)
+    equipos = [
+        "Colo-Colo",
+        "Universidad de Chile",
+        "Cobresal",
+        "Audax Italiano",
+        "Everton",
+        "Huachipato",
+    ]
+    ataques = {
+        "Colo-Colo": 0.45,
+        "Universidad de Chile": 0.25,
+        "Cobresal": 0.05,
+        "Audax Italiano": -0.05,
+        "Everton": -0.25,
+        "Huachipato": -0.45,
+    }
+    defensas = {
+        "Colo-Colo": 0.35,
+        "Universidad de Chile": 0.20,
+        "Cobresal": 0.05,
+        "Audax Italiano": -0.10,
+        "Everton": -0.20,
+        "Huachipato": -0.30,
+    }
+    mu_0 = 0.15
+
+    partidos: list[PartidoHistorico] = []
+    fecha_actual = date(2024, 2, 1)
+    for _ in range(n_vueltas):
+        for local in equipos:
+            for visita in equipos:
+                if local == visita:
+                    continue
+                es_altura = local == "Cobresal"
+                log_lh = mu_0 + home_adv + ataques[local] - defensas[visita]
+                if es_altura:
+                    log_lh += theta_altitud
+                log_la = mu_0 + ataques[visita] - defensas[local]
+
+                dist = calcular_matriz_poisson(
+                    math.exp(log_lh),
+                    math.exp(log_la),
+                    max_goals=9,
+                    rho=rho,
+                )
+                flat_probs = dist.matriz.ravel()
+                idx = int(rng.choice(len(flat_probs), p=flat_probs))
+                g_h, g_a = divmod(idx, dist.matriz.shape[1])
+
+                partidos.append(
+                    PartidoHistorico(
+                        fecha=fecha_actual,
+                        home_team=local,
+                        away_team=visita,
+                        home_goals=g_h,
+                        away_goals=g_a,
+                    )
+                )
+                fecha_actual += timedelta(days=1)
+    return partidos
+
+
+class TestGradienteAnaliticoDixonColes:
+    """Verifica que el gradiente analítico coincida con diferencias finitas."""
+
+    @pytest.mark.parametrize("usar_factores_locales", [False, True])
+    def test_gradiente_coincide_con_diferencias_finitas(
+        self,
+        usar_factores_locales: bool,
+    ) -> None:
+        partidos = _generar_liga_sintetica(seed=7, n_vueltas=2)
+        modelo = DixonColesModel(
+            xi=0.002,
+            l2_reg=0.01,
+            usar_factores_locales=usar_factores_locales,
+        )
+
+        equipos = sorted({p.home_team for p in partidos} | {p.away_team for p in partidos})
+        idx = {e: i for i, e in enumerate(equipos)}
+        n_eq = len(equipos)
+        h_idx = np.array([idx[p.home_team] for p in partidos], dtype=np.int64)
+        a_idx = np.array([idx[p.away_team] for p in partidos], dtype=np.int64)
+        x_g = np.array([p.home_goals for p in partidos], dtype=np.int64)
+        y_g = np.array([p.away_goals for p in partidos], dtype=np.int64)
+        weights = np.linspace(0.5, 1.0, len(partidos), dtype=np.float64)
+        alt_mask = np.array([1.0 if p.home_team == "Cobresal" else 0.0 for p in partidos])
+        sint_mask = np.array([1.0 if p.home_team == "Audax Italiano" else 0.0 for p in partidos])
+
+        m_00 = (x_g == 0) & (y_g == 0)
+        m_10 = (x_g == 1) & (y_g == 0)
+        m_01 = (x_g == 0) & (y_g == 1)
+        m_11 = (x_g == 1) & (y_g == 1)
+
+        rng = np.random.default_rng(123)
+        n_extra = 2 if usar_factores_locales else 0
+        params = rng.normal(0.0, 0.15, size=3 + n_extra + 2 * (n_eq - 1))
+        params[2] = -0.05  # rho factible
+
+        kwargs = {
+            "n_equipos": n_eq,
+            "h_idx": h_idx,
+            "a_idx": a_idx,
+            "x_goals": x_g,
+            "y_goals": y_g,
+            "weights": weights,
+            "alt_mask": alt_mask,
+            "sint_mask": sint_mask,
+            "m_00": m_00,
+            "m_10": m_10,
+            "m_01": m_01,
+            "m_11": m_11,
+        }
+
+        _, grad_analitico = modelo._objetivo_y_gradiente(params, **kwargs)
+        eps = 1e-6
+        grad_numerico = np.zeros_like(params)
+        for i in range(len(params)):
+            p_plus = params.copy()
+            p_minus = params.copy()
+            p_plus[i] += eps
+            p_minus[i] -= eps
+            f_plus, _ = modelo._objetivo_y_gradiente(p_plus, **kwargs)
+            f_minus, _ = modelo._objetivo_y_gradiente(p_minus, **kwargs)
+            grad_numerico[i] = (f_plus - f_minus) / (2.0 * eps)
+
+        assert np.allclose(grad_analitico, grad_numerico, rtol=1e-5, atol=1e-6)
+
+
+class TestAjusteYPrediccionDixonColes:
+    """Verifica ajuste MLE, decaimiento temporal, factores locales y anti-leakage."""
+
+    def test_recupera_jerarquia_localia_y_supera_uniforme_en_log_loss(self) -> None:
+        partidos = _generar_liga_sintetica(seed=42, n_vueltas=10, home_adv=0.35, rho=-0.10)
+        modelo = DixonColesModel(xi=0.0, l2_reg=1e-3).fit(partidos)
+
+        assert modelo.converged_ is True
+        assert modelo.home_adv > 0.15
+        # Restricción suma cero en ataque y defensa
+        assert math.isclose(sum(modelo.ataque.values()), 0.0, abs_tol=1e-10)
+        assert math.isclose(sum(modelo.defensa.values()), 0.0, abs_tol=1e-10)
+
+        # Colo-Colo debe quedar claramente arriba de Huachipato
+        assert modelo.ataque["Colo-Colo"] > modelo.ataque["Huachipato"]
+        assert modelo.defensa["Colo-Colo"] > modelo.defensa["Huachipato"]
+        ranking = modelo.ranking_equipos()
+        assert ranking[0].equipo == "Colo-Colo"
+        assert ranking[-1].equipo == "Huachipato"
+
+        # Probabilidades 1X2 bien formadas y mejor Log-Loss que baseline uniforme
+        probs = [modelo.predict_poisson(p.home_team, p.away_team).probs_1x2 for p in partidos]
+        outcomes = [resultado_desde_goles(p.home_goals, p.away_goals) for p in partidos]
+        assert log_loss_1x2(probs, outcomes) < math.log(3.0)
+
+        # Integración directa con ajustar_tasas (modelo/ajuste.py)
+        pred = modelo.predict_rates("Colo-Colo", "Huachipato")
+        tasas = ajustar_tasas(pred.lambda_h_base, pred.lambda_a_base, s_news_h=-0.5)
+        dist = calcular_matriz_poisson(tasas.lambda_h_adj, tasas.lambda_a_adj, rho=pred.rho)
+        assert math.isclose(sum(dist.probs_1x2), 1.0, abs_tol=1e-12)
+
+    def test_decaimiento_temporal_prioriza_forma_reciente(self) -> None:
+        # Dos períodos claros: hace 2 años A goleaba a B; en los últimos 30 días B golea a A.
+        partidos: list[PartidoHistorico] = []
+        base_antigua = date(2023, 1, 1)
+        base_reciente = date(2025, 1, 1)
+
+        for i in range(15):
+            partidos.append(
+                PartidoHistorico(base_antigua + timedelta(days=i * 3), "Equipo A", "Equipo B", 3, 0)
+            )
+            partidos.append(
+                PartidoHistorico(
+                    base_antigua + timedelta(days=i * 3 + 1), "Equipo B", "Equipo A", 0, 3
+                )
+            )
+        for i in range(10):
+            partidos.append(
+                PartidoHistorico(
+                    base_reciente + timedelta(days=i * 3), "Equipo A", "Equipo B", 0, 3
+                )
+            )
+            partidos.append(
+                PartidoHistorico(
+                    base_reciente + timedelta(days=i * 3 + 1), "Equipo B", "Equipo A", 3, 0
+                )
+            )
+
+        sin_decay = DixonColesModel(xi=0.0, l2_reg=1e-2).fit(partidos)
+        con_decay = DixonColesModel(xi=0.005, l2_reg=1e-2).fit(partidos)
+
+        # Sin decaimiento domina el historial (A > B); con decaimiento domina lo reciente (B > A)
+        assert sin_decay.ataque["Equipo A"] > sin_decay.ataque["Equipo B"]
+        assert con_decay.ataque["Equipo B"] > con_decay.ataque["Equipo A"]
+
+    def test_factores_locales_chilenos_detectan_efecto_altura(self) -> None:
+        partidos = _generar_liga_sintetica(
+            seed=99,
+            n_vueltas=12,
+            home_adv=0.25,
+            rho=-0.05,
+            theta_altitud=0.55,
+        )
+        modelo = DixonColesModel(xi=0.0, l2_reg=1e-3, usar_factores_locales=True).fit(partidos)
+        assert modelo.theta_altitud > 0.25
+
+        pred_altura = modelo.predict_rates("Cobresal", "Everton")
+        pred_sin_altura = modelo.predict_rates("Cobresal", "Everton", altitud_alta=False)
+        assert pred_altura.lambda_h_base > pred_sin_altura.lambda_h_base
+
+    def test_anti_leakage_y_fallback_recien_ascendido(self) -> None:
+        partidos = _generar_liga_sintetica(seed=11, n_vueltas=2)
+        fecha_corte_pasada = date(2024, 2, 10)
+
+        with pytest.raises(ValueError, match="data leakage"):
+            DixonColesModel().fit(partidos, fecha_referencia=fecha_corte_pasada)
+
+        modelo = DixonColesModel().fit(partidos)
+        with pytest.raises(KeyError, match="no visto"):
+            modelo.predict_rates("Deportes Limache", "Colo-Colo")
+
+        pred_fallback = modelo.predict_rates(
+            "Deportes Limache",
+            "Colo-Colo",
+            fallback_promedio=True,
+        )
+        assert pred_fallback.lambda_h_base > 0.0
+        assert pred_fallback.lambda_a_base > 0.0

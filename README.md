@@ -129,6 +129,6 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 | Vía | Alcance | Estado |
 | --- | --- | --- |
 | **Base** | Estructura modular (`uv`), contratos Pydantic (`NewsEvent`, `MatchSnapshot`), ajuste `tanh` + matriz Poisson y tests | ✅ Completado |
-| **Vía A** | Ingesta histórica, baseline Dixon-Coles con decaimiento temporal y validación *walk-forward* (Log-Loss / Brier) | 🚧 Próximo |
+| **Vía A** | Catálogo canónico de clubes chilenos, métricas 1X2 + *devig*, baseline Dixon-Coles MLE con decaimiento temporal (pendiente conector histórico y *walk-forward*) | 🚧 En progreso |
 | **Vía B** | Ingesta RSS, deduplicación semántica, extractor LLM estructurado y *snapshots* en *shadow mode* (`T-24h` / `T-45m`) | ⏳ Pendiente |
 | **Vía C** | Cálculo de $\delta_{\text{XI}}$, integración multimodal y ablación (`Baseline` vs `T-24h` vs `T-45m` vs cuotas sin margen) | ⏳ Pendiente |
