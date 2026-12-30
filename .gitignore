@@ -1,24 +1,38 @@
-# Python
+# =========================
+# Python & Packaging
+# =========================
 __pycache__/
 *.py[cod]
 *$py.class
+*.so
 *.egg-info/
+*.egg
 .eggs/
 dist/
 build/
+pip-wheel-metadata/
+
+# Virtual environments
 .venv/
+venv/
+ENV/
+env/
+
+# =========================
+# Testing, Lint & Typecheck
+# =========================
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.hypothesis/
 .coverage
+.coverage.*
+coverage.xml
 htmlcov/
 
-# Environment & secrets
-.env
-.env.*
-!.env.example
-
-# Data stages (keep directory structure via .gitkeep)
+# =========================
+# Data, Notebooks & Local DBs
+# =========================
 data/raw/*
 !data/raw/.gitkeep
 data/interim/*
@@ -26,7 +40,31 @@ data/interim/*
 data/processed/*
 !data/processed/.gitkeep
 
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite3
+.ipynb_checkpoints/
+
+# =========================
+# Secrets & Logs
+# =========================
+.env
+.env.*
+!.env.example
+logs/
+*.log
+
+# =========================
 # OS & Editors
+# =========================
 .DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
 .vscode/
 .idea/
+*.swp
+*.swo
+*~

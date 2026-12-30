@@ -1,0 +1,8 @@
+# Ignora todos los artefactos de datos locales en cada etapa del pipeline.
+# Se versionan únicamente la estructura de carpetas (.gitkeep) y este archivo.
+raw/*
+!raw/.gitkeep
+interim/*
+!interim/.gitkeep
+processed/*
+!processed/.gitkeep
