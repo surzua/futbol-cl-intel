@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: capture-rss-shadow
+  group: data-shadow-write
   cancel-in-progress: false
 
 jobs:

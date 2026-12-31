@@ -24,12 +24,13 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 
 * **Prerrequisitos:** definir proveedor y modelo económico con salida JSON estructurada (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL` en `.env` local y GitHub Secrets).
 * **Tareas:**
-  * [ ] Agregar filtro de antigüedad máxima en `src/noticias/extractor.py` (ej. descartar notas con `published_at_utc` mayor a 14 días respecto a `fetched_at_utc`, para evitar artículos históricos antiguos captados por RSS).
-  * [ ] Afinar `_KEYWORDS_SENAL_RE` en `src/noticias/extractor.py` para reducir falsos positivos evidentes (p. ej. notas de mercado/fichajes o crónicas históricas) manteniendo alto *recall*.
-  * [ ] Implementar estado incremental de procesamiento (`processed_item_ids` / cursor persistido) para procesar únicamente artículos nuevos desde `noticias_raw.jsonl` y fusionar eventos nuevos con la ventana reciente de `eventos_deduplicados.jsonl` (72h).
-  * [ ] Agregar tests unitarios para el cursor incremental y el filtro de antigüedad en `tests/test_extractor.py`.
-  * [ ] Crear workflow o paso automatizado (en `.github/workflows/`) que ejecute la extracción incremental y persista `interim/eventos_deduplicados.jsonl` en la rama `data-shadow`.
-  * [ ] Agregar atajo `make pull-shadow-all` (o ampliar `make pull-shadow-rss`) en `Makefile` para traer noticias crudas + eventos deduplicados en local.
+  * [x] Agregar filtro de antigüedad máxima en `src/noticias/extractor.py` (ej. descartar notas con `published_at_utc` mayor a 14 días respecto a `fetched_at_utc`, para evitar artículos históricos antiguos captados por RSS).
+  * [x] Afinar `_KEYWORDS_SENAL_RE` en `src/noticias/extractor.py` para reducir falsos positivos evidentes (p. ej. notas de mercado/fichajes o crónicas históricas) manteniendo alto *recall*.
+  * [x] Implementar estado incremental de procesamiento (`processed_item_ids` / cursor persistido) para procesar únicamente artículos nuevos desde `noticias_raw.jsonl` y fusionar eventos nuevos con la ventana reciente de `eventos_deduplicados.jsonl` (72h).
+  * [x] Agregar tests unitarios para el cursor incremental y el filtro de antigüedad en `tests/test_extractor.py`.
+  * [x] Crear workflow o paso automatizado (en `.github/workflows/`) que ejecute la extracción incremental y persista `interim/eventos_deduplicados.jsonl` en la rama `data-shadow`.
+  * [x] Agregar atajo `make pull-shadow-all` (o ampliar `make pull-shadow-rss`) en `Makefile` para traer noticias crudas + eventos deduplicados en local.
+  * [ ] Configurar `LLM_API_KEY` (y opcionalmente `LLM_PROVIDER` / `LLM_MODEL`) en `.env` local y en GitHub Repository Secrets, y verificar la primera corrida real sobre `data-shadow`.
 * **Criterio de terminado:** tras correr el extractor sobre `data-shadow`, `eventos_deduplicados.jsonl` contiene `NewsEvent` válidos con trazabilidad de fuentes, una segunda ejecución sobre los mismos artículos realiza `0` llamadas al LLM, y se observan eventos confirmados (`c_e = 1`) reales.
 
 ---

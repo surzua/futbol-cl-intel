@@ -1,0 +1,136 @@
+name: Extract News (LLM Shadow Mode)
+
+on:
+  workflow_run:
+    workflows: ["Capture RSS (Shadow Mode)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      max_llm_calls:
+        description: "Límite máximo de llamadas al LLM por corrida"
+        required: false
+        default: "40"
+      max_age_days:
+        description: "Antigüedad máxima de artículos en días"
+        required: false
+        default: "14"
+      dry_run:
+        description: "Solo ejecutar pre-filtro sin invocar LLM ni commitear"
+        type: boolean
+        required: false
+        default: false
+      reset_state:
+        description: "Ignorar cursor y reprocesar desde cero"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data-shadow-write
+  cancel-in-progress: false
+
+jobs:
+  extract:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout código (main)
+        uses: actions/checkout@v4
+
+      - name: Instalar uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sincronizar dependencias
+        run: uv sync --locked
+
+      - name: Preparar rama data-shadow
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p shadow_data
+          git -C shadow_data init
+          git -C shadow_data config user.name "github-actions[bot]"
+          git -C shadow_data config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C shadow_data remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if ! git -C shadow_data ls-remote --exit-code --heads origin data-shadow >/dev/null 2>&1; then
+            echo "La rama data-shadow aún no existe; nada que extraer."
+            exit 0
+          fi
+          git -C shadow_data fetch --depth 1 origin data-shadow
+          git -C shadow_data checkout -B data-shadow FETCH_HEAD
+
+      - name: Ejecutar extracción incremental de eventos NewsEvent
+        id: run_extract
+        env:
+          LLM_PROVIDER: ${{ secrets.LLM_PROVIDER || vars.LLM_PROVIDER || 'gemini' }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL || vars.LLM_MODEL || '' }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL || vars.LLM_BASE_URL || '' }}
+          INPUT_MAX_LLM_CALLS: ${{ inputs.max_llm_calls || '40' }}
+          INPUT_MAX_AGE_DAYS: ${{ inputs.max_age_days || '14' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+          INPUT_RESET_STATE: ${{ inputs.reset_state || false }}
+        run: |
+          set -o pipefail
+          if [ ! -f shadow_data/rss/noticias_raw.jsonl ]; then
+            echo "No existe shadow_data/rss/noticias_raw.jsonl; omitiendo."
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          EXTRA_ARGS=()
+          EFFECTIVE_DRY_RUN="$INPUT_DRY_RUN"
+          if [ "$EFFECTIVE_DRY_RUN" != "true" ] && [ -z "$LLM_API_KEY" ]; then
+            echo "⚠️ Secret LLM_API_KEY no configurado en GitHub Actions; ejecutando en --dry-run."
+            EFFECTIVE_DRY_RUN="true"
+          fi
+          if [ "$EFFECTIVE_DRY_RUN" = "true" ]; then
+            EXTRA_ARGS+=(--dry-run)
+          fi
+          if [ "$INPUT_RESET_STATE" = "true" ]; then
+            EXTRA_ARGS+=(--reset-state)
+          fi
+
+          uv run python -m noticias.extractor \
+            --input shadow_data/rss/noticias_raw.jsonl \
+            --output shadow_data/interim/eventos_deduplicados.jsonl \
+            --state shadow_data/interim/extractor_state.json \
+            --max-age-days "$INPUT_MAX_AGE_DAYS" \
+            --max-llm-calls "$INPUT_MAX_LLM_CALLS" \
+            "${EXTRA_ARGS[@]}" | tee extract_summary.txt
+
+          {
+            echo "## Extracción LLM Incremental ($(date -u +'%Y-%m-%d %H:%M:%S UTC'))"
+            if [ "$EFFECTIVE_DRY_RUN" = "true" ]; then
+              echo "> Modo \`dry-run\` (sin llamadas LLM ni escritura en \`data-shadow\`)."
+            fi
+            echo '```text'
+            cat extract_summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$EFFECTIVE_DRY_RUN" = "true" ]; then
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_push=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Persistir eventos deduplicados y cursor en rama data-shadow
+        if: steps.run_extract.outputs.should_push == 'true'
+        run: |
+          if [ -z "$(git -C shadow_data status --porcelain)" ]; then
+            echo "Sin cambios nuevos en eventos/cursor; no se crea commit."
+            exit 0
+          fi
+          TOTAL_EVENTOS=$(wc -l < shadow_data/interim/eventos_deduplicados.jsonl | tr -d ' ')
+          TS_UTC=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          git -C shadow_data add -A
+          git -C shadow_data commit -m "chore(noticias): extract incremental ${TS_UTC} (eventos=${TOTAL_EVENTOS})"
+          git -C shadow_data push -u origin data-shadow

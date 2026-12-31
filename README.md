@@ -85,7 +85,8 @@ Validación cronológica estrictamente fuera de muestra (`make benchmark`) sobre
 futbol-cl-intel/
 ├── .github/workflows/
 │   ├── ci.yml                  # CI: ruff lint/format + pytest con uv
-│   └── capture-rss.yml         # Captura RSS append-only hacia rama data-shadow
+│   ├── capture-rss.yml         # Captura RSS append-only hacia rama data-shadow
+│   └── extract-news.yml        # Extracción LLM incremental encadenada a capture-rss
 ├── docs/
 │   ├── IDEA_PROYECTO.md        # Fuente de verdad de arquitectura y matemática
 │   └── ROADMAP.md              # Plan operativo por fases y sesiones de trabajo
@@ -148,7 +149,9 @@ make check
 | `make benchmark` | Corre validación *walk-forward* y ablación baseline (2022–2026) |
 | `make capture-rss` | Captura local *append-only* de los 6 feeds RSS chilenos |
 | `make pull-shadow-rss` | Sincroniza `data/raw/rss/noticias_raw.jsonl` desde `origin/data-shadow` |
-| `make radar-dry-run` | Ejecuta el pre-filtro local de relevancia sin consumir tokens LLM |
+| `make pull-shadow-all` | Sincroniza RSS crudos, `eventos_deduplicados.jsonl` y cursor desde `origin/data-shadow` |
+| `make radar-dry-run` | Ejecuta el pre-filtro local y cursor en modo lectura sin consumir tokens LLM |
+| `make extract-news` | Ejecuta la extracción LLM incremental sobre artículos pendientes |
 | `make clean` | Limpia cachés temporales de `pytest` y `ruff` |
 
 ### Configuración de entorno (opcional para extracción LLM)
@@ -209,7 +212,7 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 | Hito | Descripción | Estado |
 | --- | --- | --- |
 | **Captura RSS automatizada** | Cron vía `cron-job.org` → GitHub Actions (`capture-rss.yml`) → rama huérfana `data-shadow` | ✅ En operación |
-| **Extracción LLM incremental** | Workflow incremental sobre noticias nuevas con cursor de procesados hacia `NewsEvent` deduplicados | ⏳ Pendiente |
+| **Extracción LLM incremental** | Workflow encadenado (`extract-news.yml`) con cursor `extractor_state.json` y pre-filtro afinado (pendiente configurar `LLM_API_KEY` en Secrets) | 🟡 Listo para activar |
 | **Orquestación de fixtures y cortes** | Runner de calendario (`chi.1`) para congelar automáticamente snapshots `T-24h` y `T-45m` (con planillas oficiales) | ⏳ Pendiente |
 | **Datos de jugadores (`δ_XI`) y xG** | Conector de métricas individuales por 90 min (`PerfilJugadorXI`) y xG/xGA por partido | ⏳ Pendiente |
 | **Cuotas de cierre 1X2** | Registro automatizado de cuotas de cierre para benchmark contra probabilidades *devig* reales | ⏳ Pendiente |

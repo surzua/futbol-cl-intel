@@ -1,17 +1,24 @@
-"""Pruebas unitarias para el extractor estructurado LLM y su pre-filtro determinista."""
+"""Pruebas unitarias para el extractor estructurado LLM, pre-filtro y cursor incremental."""
 
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from ingesta.rss import RawNewsItem
+from ingesta.rss import ArchivoNoticiasJSONL, RawNewsItem
 from noticias.extractor import (
+    ArchivoEstadoExtractor,
+    ArchivoEventosJSONL,
     ConfiguracionLLMError,
+    RespuestaExtraccionLLM,
+    adaptar_schema_gemini,
     construir_prompt_extraccion,
     crear_cliente_llm_desde_env,
+    ejecutar_extraccion_incremental,
     es_articulo_relevante,
+    es_articulo_vigente,
     extraer_eventos,
     extraer_y_deduplicar_lote,
     parsear_respuesta_llm,
@@ -22,7 +29,7 @@ from noticias.schemas import CategoriaEvento
 class _FakeLLMClient:
     """Cliente LLM determinista en memoria para pruebas offline."""
 
-    def __init__(self, respuestas: list[str]) -> None:
+    def __init__(self, respuestas: list[str | Exception]) -> None:
         self._respuestas = list(respuestas)
         self.llamadas: int = 0
         self.ultimo_schema: dict[str, Any] | None = None
@@ -37,7 +44,10 @@ class _FakeLLMClient:
         assert user_prompt
         self.llamadas += 1
         self.ultimo_schema = json_schema
-        return self._respuestas.pop(0)
+        siguiente = self._respuestas.pop(0)
+        if isinstance(siguiente, Exception):
+            raise siguiente
+        return siguiente
 
 
 def _articulo(
@@ -46,6 +56,7 @@ def _articulo(
     title: str,
     summary: str,
     ts: datetime | None = None,
+    fetched_ts: datetime | None = None,
     clubes: tuple[str, ...] = (),
 ) -> RawNewsItem:
     return RawNewsItem(
@@ -54,12 +65,13 @@ def _articulo(
         title=title,
         summary=summary,
         published_at_utc=ts or datetime(2026, 4, 10, 14, 0, tzinfo=UTC),
+        fetched_at_utc=fetched_ts,
         clubes_detectados=clubes,
     )
 
 
 class TestPrefiltroRelevancia:
-    """Verifica ahorro de llamadas LLM descartando notas fuera de taxonomía o sin clubes CL."""
+    """Verifica ahorro de llamadas LLM descartando notas antiguas, promos o fuera de taxonomía."""
 
     def test_filtra_notas_relevantes_vs_irrelevantes(self) -> None:
         relevante = _articulo(
@@ -85,9 +97,75 @@ class TestPrefiltroRelevancia:
         assert es_articulo_relevante(fichaje_irrelevante) is False
         assert es_articulo_relevante(sin_club_cl) is False
 
+    def test_filtra_antiguedad_promos_apuestas_femenino_y_mercado_copa(self) -> None:
+        ahora = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+        antiguo = _articulo(
+            source="Emol Deportes",
+            title="Clásico entre la U y la UC fue suspendido por incidentes",
+            summary="Partido suspendido hace más de un año.",
+            ts=datetime(2025, 1, 10, 12, 0, tzinfo=UTC),
+            fetched_ts=ahora,
+            clubes=("Universidad de Chile", "Universidad Católica"),
+        )
+        promo_apuestas = _articulo(
+            source="RedGol",
+            title="Código promocional Betano REDVIP en 2026 para Colo Colo",
+            summary="Guía del operador con análisis de lesiones y bajas para apostar.",
+            ts=ahora - timedelta(hours=2),
+            fetched_ts=ahora,
+            clubes=("Colo-Colo",),
+        )
+        femenino = _articulo(
+            source="RedGol",
+            title="Colo Colo Femenino confirma lesión de su delantera antes de la fecha",
+            summary="Descartada por esguince en el torneo femenino.",
+            ts=ahora - timedelta(hours=2),
+            fetched_ts=ahora,
+            clubes=("Colo-Colo",),
+        )
+        mercado_libertadores = _articulo(
+            source="RedGol",
+            title="Everton ficha goleador pensando en Copa Libertadores 2027",
+            summary="El club busca bajar el promedio de edad para la Libertadores.",
+            ts=ahora - timedelta(hours=2),
+            fetched_ts=ahora,
+            clubes=("Everton",),
+        )
+        rotacion_real = _articulo(
+            source="AlAireLibre",
+            title="Colo-Colo prepara rotación y equipo alternativo pensando en Libertadores",
+            summary="El técnico dosificará titulares este fin de semana.",
+            ts=ahora - timedelta(hours=2),
+            fetched_ts=ahora,
+            clubes=("Colo-Colo",),
+        )
+
+        assert es_articulo_vigente(antiguo, max_antiguedad_dias=14.0) is False
+        assert es_articulo_vigente(antiguo, max_antiguedad_dias=None) is True
+        assert es_articulo_relevante(antiguo) is False
+        assert es_articulo_relevante(promo_apuestas) is False
+        assert es_articulo_relevante(femenino) is False
+        assert es_articulo_relevante(mercado_libertadores) is False
+        assert es_articulo_relevante(rotacion_real) is True
+
 
 class TestExtraccionEstructuradaYAnclaje:
     """Valida parseo estricto, normalización de club, descarte extranjero y flujo end-to-end."""
+
+    def test_adaptar_schema_gemini_elimina_defs_ref_anyof_y_additional_properties(self) -> None:
+        raw_schema = RespuestaExtraccionLLM.model_json_schema()
+        gemini_schema = adaptar_schema_gemini(raw_schema)
+        serializado = json.dumps(gemini_schema)
+
+        assert "$defs" not in serializado
+        assert "$ref" not in serializado
+        assert "anyOf" not in serializado
+        assert "additionalProperties" not in serializado
+
+        item_props = gemini_schema["properties"]["eventos"]["items"]["properties"]
+        assert item_props["jugador"]["type"] == "string"
+        assert item_props["jugador"]["nullable"] is True
+        assert "baja_fisica" in item_props["categoria"]["enum"]
 
     def test_parsea_json_con_fences_normaliza_club_y_descarta_extranjeros(self) -> None:
         art = _articulo(
@@ -190,12 +268,10 @@ class TestExtraccionEstructuradaYAnclaje:
 
         eventos = extraer_y_deduplicar_lote([art_1, art_ruido, art_2], cliente=fake)
 
-        # Solo 2 llamadas al LLM (art_ruido filtrado antes de invocar al cliente)
         assert fake.llamadas == 2
         assert fake.ultimo_schema is not None
         assert "eventos" in fake.ultimo_schema.get("properties", {})
 
-        # Los 2 reportes de fuentes distintas se fusionan en 1 evento confirmado (c_e == 1)
         assert len(eventos) == 1
         ev = eventos[0]
         assert ev.equipo == "Cobresal"
@@ -221,6 +297,247 @@ class TestExtraccionEstructuradaYAnclaje:
         assert "rotacion_copa" in sys_p
         assert "Audax Italiano" in usr_p
 
-        # Sin prefiltro y sin API key debe lanzar ConfiguracionLLMError
         with pytest.raises(ConfiguracionLLMError):
             extraer_eventos(art, aplicar_prefiltro=False)
+
+
+class TestExtraccionIncremental:
+    """Valida cursor persistente, idempotencia, fusión cross-run y reintentos ante fallos."""
+
+    def test_idempotencia_y_confirmacion_cross_run(self, tmp_path: Path) -> None:
+        raw_path = tmp_path / "noticias_raw.jsonl"
+        out_path = tmp_path / "eventos_deduplicados.jsonl"
+        state_path = tmp_path / "extractor_state.json"
+
+        t1 = datetime(2026, 12, 30, 10, 0, tzinfo=UTC)
+        t2 = datetime(2026, 12, 30, 14, 0, tzinfo=UTC)
+
+        art_1 = _articulo(
+            source="AlAireLibre",
+            title="Sifup denuncia a Colo-Colo por grave incumplimiento laboral",
+            summary="Conflicto institucional por vacaciones impagas.",
+            ts=t1,
+            fetched_ts=t1 + timedelta(minutes=15),
+            clubes=("Colo-Colo",),
+        )
+        art_ruido = _articulo(
+            source="RedGol",
+            title="Código promocional Betsson para el fútbol chileno",
+            summary="Operadores y apuestas deportivas.",
+            ts=t1,
+            fetched_ts=t1 + timedelta(minutes=15),
+            clubes=("Colo-Colo",),
+        )
+
+        archivo_raw = ArchivoNoticiasJSONL(raw_path)
+        archivo_raw.append_items([art_1, art_ruido])
+
+        # Dry-run no llama al LLM ni crea archivos de estado/salida
+        res_dry = ejecutar_extraccion_incremental(
+            input_path=raw_path,
+            output_path=out_path,
+            state_path=state_path,
+            dry_run=True,
+        )
+        assert res_dry.articulos_nuevos == 2
+        assert res_dry.candidatos_nuevos == 1
+        assert res_dry.llamadas_llm == 0
+        assert not out_path.exists()
+        assert not state_path.exists()
+
+        # Corrida 1: extrae evento de 1 fuente (c_e = 0) y marca ambos artículos procesados
+        fake_1 = _FakeLLMClient(
+            [
+                json.dumps(
+                    {
+                        "eventos": [
+                            {
+                                "categoria": "conflicto_institucional",
+                                "equipo": "Colo-Colo",
+                                "jugador": None,
+                                "p_ausencia": 0.0,
+                                "fuente_oficial": False,
+                                "resumen": "Sifup denuncia a Colo-Colo por incumplimiento laboral.",
+                            }
+                        ]
+                    }
+                )
+            ]
+        )
+        res_1 = ejecutar_extraccion_incremental(
+            input_path=raw_path,
+            output_path=out_path,
+            state_path=state_path,
+            cliente=fake_1,
+        )
+        assert fake_1.llamadas == 1
+        assert res_1.llamadas_llm == 1
+        assert res_1.eventos_totales_deduplicados == 1
+        assert res_1.eventos_confirmados == 0
+
+        # Corrida 2 sin artículos nuevos: 0 llamadas al LLM
+        fake_2 = _FakeLLMClient([])
+        res_2 = ejecutar_extraccion_incremental(
+            input_path=raw_path,
+            output_path=out_path,
+            state_path=state_path,
+            cliente=fake_2,
+        )
+        assert fake_2.llamadas == 0
+        assert res_2.articulos_nuevos == 0
+        assert res_2.llamadas_llm == 0
+        assert res_2.eventos_totales_deduplicados == 1
+
+        # Corrida 3 con segunda fuente independiente -> se fusiona y alcanza c_e = 1
+        art_2 = _articulo(
+            source="La Tercera El Deportivo",
+            title="Sifup arremete contra Colo-Colo tras grave incumplimiento laboral",
+            summary="Denuncia formal del sindicato contra el club albo.",
+            ts=t2,
+            fetched_ts=t2 + timedelta(minutes=10),
+            clubes=("Colo-Colo",),
+        )
+        archivo_raw.append_items([art_2])
+
+        fake_3 = _FakeLLMClient(
+            [
+                json.dumps(
+                    {
+                        "eventos": [
+                            {
+                                "categoria": "conflicto_institucional",
+                                "equipo": "Colo Colo",
+                                "jugador": None,
+                                "p_ausencia": 0.0,
+                                "fuente_oficial": False,
+                                "resumen": (
+                                    "Denuncia del Sifup contra Colo-Colo "
+                                    "por incumplimiento laboral."
+                                ),
+                            }
+                        ]
+                    }
+                )
+            ]
+        )
+        res_3 = ejecutar_extraccion_incremental(
+            input_path=raw_path,
+            output_path=out_path,
+            state_path=state_path,
+            cliente=fake_3,
+        )
+        assert fake_3.llamadas == 1
+        assert res_3.articulos_nuevos == 1
+        assert res_3.eventos_totales_deduplicados == 1
+        assert res_3.eventos_confirmados == 1
+
+        eventos_disco = ArchivoEventosJSONL(out_path).cargar()
+        assert len(eventos_disco) == 1
+        assert eventos_disco[0].c_e == 1
+        assert eventos_disco[0].num_fuentes_independientes == 2
+        assert eventos_disco[0].timestamp_utc == t2
+
+        estado = ArchivoEstadoExtractor(state_path).cargar()
+        assert estado.processed_item_ids == {art_1.item_id, art_ruido.item_id, art_2.item_id}
+        assert estado.total_llm_calls == 2
+
+    def test_error_transitorio_no_marca_procesado_y_respeta_max_llm_calls(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        raw_path = tmp_path / "noticias_raw.jsonl"
+        out_path = tmp_path / "eventos_deduplicados.jsonl"
+        state_path = tmp_path / "extractor_state.json"
+
+        t0 = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+        a1 = _articulo(
+            source="AlAireLibre",
+            title="Everton sufre desgarro de volante titular",
+            summary="Descartado por lesión muscular.",
+            ts=t0,
+            fetched_ts=t0 + timedelta(minutes=5),
+            clubes=("Everton",),
+        )
+        a2 = _articulo(
+            source="En Cancha",
+            title="Palestino confirma suspensión de su lateral por roja directa",
+            summary="Tribunal de Disciplina aplicó una fecha.",
+            ts=t0 + timedelta(minutes=1),
+            fetched_ts=t0 + timedelta(minutes=5),
+            clubes=("Palestino",),
+        )
+        a3 = _articulo(
+            source="RedGol",
+            title="La Serena presenta a su nuevo DT para la temporada",
+            summary="Confirmado el nuevo técnico tras cambio de cuerpo técnico.",
+            ts=t0 + timedelta(minutes=2),
+            fetched_ts=t0 + timedelta(minutes=5),
+            clubes=("Deportes La Serena",),
+        )
+        ArchivoNoticiasJSONL(raw_path).append_items([a1, a2, a3])
+
+        # max_llm_calls=2: a1 falla transitoriamente, a2 triunfa, a3 queda diferido
+        fake_1 = _FakeLLMClient(
+            [
+                TimeoutError("HTTP 429 rate limit"),
+                json.dumps(
+                    {
+                        "eventos": [
+                            {
+                                "categoria": "suspension",
+                                "equipo": "Palestino",
+                                "jugador": "Dilan Zúñiga",
+                                "p_ausencia": 1.0,
+                                "fuente_oficial": True,
+                                "resumen": "Suspendido una fecha por tarjeta roja directa.",
+                            }
+                        ]
+                    }
+                ),
+            ]
+        )
+        res_1 = ejecutar_extraccion_incremental(
+            input_path=raw_path,
+            output_path=out_path,
+            state_path=state_path,
+            cliente=fake_1,
+            max_llm_calls=2,
+        )
+        assert res_1.llamadas_llm == 1
+        assert res_1.pendientes_por_limite == 1
+        assert a1.item_id in res_1.errores_por_item
+        estado_1 = ArchivoEstadoExtractor(state_path).cargar()
+        assert a2.item_id in estado_1.processed_item_ids
+        assert a1.item_id not in estado_1.processed_item_ids
+        assert a3.item_id not in estado_1.processed_item_ids
+
+        # Siguiente corrida procesa exactamente los 2 pendientes (a1 reintentado + a3)
+        fake_2 = _FakeLLMClient(
+            [
+                json.dumps({"eventos": []}),
+                json.dumps(
+                    {
+                        "eventos": [
+                            {
+                                "categoria": "cambio_dt",
+                                "equipo": "Deportes La Serena",
+                                "jugador": None,
+                                "p_ausencia": 0.0,
+                                "fuente_oficial": False,
+                                "resumen": "Nuevo DT presentado en Deportes La Serena.",
+                            }
+                        ]
+                    }
+                ),
+            ]
+        )
+        res_2 = ejecutar_extraccion_incremental(
+            input_path=raw_path,
+            output_path=out_path,
+            state_path=state_path,
+            cliente=fake_2,
+        )
+        assert res_2.articulos_nuevos == 2
+        assert res_2.llamadas_llm == 2
+        assert res_2.eventos_totales_deduplicados == 2
+        assert res_2.errores_por_item == {}
