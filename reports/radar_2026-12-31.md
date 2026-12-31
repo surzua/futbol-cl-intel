@@ -1,6 +1,6 @@
-# 📡 Radar de Inteligencia Deportiva — Primera División Chile (2026-12-31 16:01 UTC)
+# 📡 Radar de Inteligencia Deportiva — Primera División Chile (2026-12-31 17:01 UTC)
 
-> **Ventana de noticias:** últimas 168h · **Partidos con snapshot:** 0 · **Confirmados (`c_e = 1`):** 1 · **Rumores (`c_e = 0`):** 5
+> **Ventana de noticias:** últimas 168h · **Partidos con snapshot:** 0 · **Confirmados (`c_e = 1`):** 1 · **Rumores (`c_e = 0`):** 4
 
 ## ⚽ Partidos de la fecha (Base Dixon-Coles vs. Ajustado)
 
@@ -10,9 +10,7 @@ _No hay partidos con snapshots congelados (`T-24h` / `T-45m`) en la ventana actu
 
 ### Colo-Colo *(Grande)*
 - **Confirmados (`c_e = 1` · 1):**
-  - **[Conflicto institucional]** El Sifup denunció incumplimiento laboral de Colo‑Colo por no pagar finiquitos y vacaciones al exjugador Matías Fernández, generando un conflicto institucional. — *Fuentes: La Tercera El Deportivo, En Cancha, RedGol* (`2026-12-31 13:20 UTC`)
-- **Rumores / 1 fuente (`c_e = 0`, excluidos del modelo · 1):**
-  - **[Conflicto institucional]** Denuncia del Sifup contra Colo-Colo tras la actuación de un jugador, generando conflicto institucional. — *Fuentes: En Cancha* (`2026-12-31 12:24 UTC`)
+  - **[Conflicto institucional]** Sifup reclama finiquitos impagos al club, generando conflicto institucional. — *Fuentes: En Cancha, La Tercera El Deportivo, RedGol, AlAireLibre* (`2026-12-31 16:33 UTC`)
 
 ### Audax Italiano
 - **Confirmados (`c_e = 1`):** ninguno.
@@ -40,22 +38,22 @@ _No hay partidos con snapshots congelados (`T-24h` / `T-45m`) en la ventana actu
 
 | Segmento | Eventos totales | Confirmados (`c_e = 1`) | Rumores (`c_e = 0`) |
 | --- | ---: | ---: | ---: |
-| **3 Grandes** (Colo-Colo, U. de Chile, U. Católica) | 2 (33%) | 1 (100%) | 1 |
-| **Resto de la liga** (13 clubes) | 4 (67%) | 0 (0%) | 4 |
-| **Total** | **6** | **1** | **5** |
+| **3 Grandes** (Colo-Colo, U. de Chile, U. Católica) | 1 (20%) | 1 (100%) | 0 |
+| **Resto de la liga** (13 clubes) | 4 (80%) | 0 (0%) | 4 |
+| **Total** | **5** | **1** | **4** |
 
 ### Distribución por categoría
 
 | Categoría | Total | Confirmados (`c_e = 1`) | Rumores (`c_e = 0`) |
 | --- | ---: | ---: | ---: |
 | Cambio de DT | 4 | 0 | 4 |
-| Conflicto institucional | 2 | 1 | 1 |
+| Conflicto institucional | 1 | 1 | 0 |
 
 ### Cobertura por club
 
 | Club | Segmento | Total | Confirmados (`c_e = 1`) | Rumores (`c_e = 0`) |
 | --- | --- | ---: | ---: | ---: |
-| Colo-Colo | Grande | 2 | 1 | 1 |
+| Colo-Colo | Grande | 1 | 1 | 0 |
 | Audax Italiano | Resto | 1 | 0 | 1 |
 | Cobresal | Resto | 1 | 0 | 1 |
 | Deportes La Serena | Resto | 1 | 0 | 1 |
