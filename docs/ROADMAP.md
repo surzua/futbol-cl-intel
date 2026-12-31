@@ -54,18 +54,18 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 
 ---
 
-### Fase 3 — Producto 1: Radar de Inteligencia Deportiva pre-fecha *(Alto valor inmediato)*
+### Fase 3 — Producto 1: Radar de Inteligencia Deportiva pre-fecha *(✅ Completada)*
 
 **Objetivo:** materializar el primer producto del proyecto (útil desde el día 1, incluso antes de calibrar el modelo multimodal) con reportes claros y accionables por fecha.
 
 * **Prerrequisitos:** Fases 1 y 2 funcionando (o Fase 1 como versión mínima del radar de noticias).
 * **Tareas:**
-  * [ ] Crear un generador de reporte pre-fecha (p. ej. `src/reportes/radar.py`) en Markdown/HTML que resuma por partido:
-    * Eventos confirmados (`c_e = 1`) y rumores no confirmados (`c_e = 0`, marcados aparte) agrupados por club y categoría.
-    * Probabilidades 1X2 base (`Dixon-Coles`) vs. ajustadas (`T-24h` / `T-45m`) y marcador más probable.
-    * Diagnóstico de asimetría mediática (cobertura de los 3 grandes vs. resto de la liga).
-  * [ ] Definir canal de entrega automática (ej. GitHub Issue/Summary semanal, archivo en `data-shadow`, notificación por Telegram/Discord o vista ligera en Streamlit).
-  * [ ] Añadir comando `make radar-report` en `Makefile`.
+  * [x] Crear un generador de reporte pre-fecha (`src/reportes/radar.py`) en Markdown y HTML autocontenido que resuma por partido:
+    * Eventos confirmados (`c_e = 1`) y rumores no confirmados (`c_e = 0`, marcados aparte) agrupados por club y categoría, más sección de actualidad de clubes fuera de ventana de partido.
+    * Probabilidades 1X2 base (`Dixon-Coles`) vs. ajustadas (`T-24h` / `T-45m`), $\Delta$ en puntos porcentuales y marcador más probable.
+    * Diagnóstico cuantitativo de asimetría mediática (cobertura de los 3 grandes vs. resto de la liga, desglosado por club y categoría).
+  * [x] Definir canal de entrega automática (`.github/workflows/radar-report.yml`, encadenado a `Freeze Snapshots` y ejecutable manualmente vía `workflow_dispatch`): publica el boletín en GitHub Step Summary, persiste `reports/radar_latest.md`, `reports/radar_latest.html` y archivo fechado `reports/radar_YYYY-MM-DD.md` en `data-shadow`, y permite publicar/actualizar un GitHub Issue etiquetado (`publish_issue=true`).
+  * [x] Añadir comando `make radar-report` en `Makefile` (y sincronización en `make pull-shadow-all`) + tests unitarios e integración en `tests/test_radar.py`.
 * **Criterio de terminado:** cada fecha genera automáticamente un boletín legible previo a los partidos sin intervención manual.
 
 ---
@@ -123,8 +123,8 @@ make pull-shadow-all
 # 2. Verificar salud del repo y tests
 make check
 
-# 3. Probar el orquestador de snapshots sin escribir en disco
-make freeze-snapshots-dry-run
+# 3. Generar el boletín pre-fecha en local (Markdown + HTML)
+make radar-report
 ```
 
-> **Siguiente paso recomendado:** subir Fase 2 a `main` (opcionalmente configurar `cron-job.org` cada 30 min hacia `freeze-snapshots.yml` para precisión en `T-45m`) y avanzar a **Fase 3** (Producto 1: Radar de Inteligencia Deportiva pre-fecha).
+> **Siguiente paso recomendado:** subir Fase 3 a `main`, probar `.github/workflows/radar-report.yml` en GitHub Actions y avanzar a **Fase 4** (conector de cuotas de cierre 1X2 para benchmark real contra el mercado *devig*).

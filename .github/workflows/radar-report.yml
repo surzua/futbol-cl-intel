@@ -1,0 +1,137 @@
+name: Radar Pre-Fecha (Producto 1)
+
+on:
+  workflow_run:
+    workflows: ["Freeze Snapshots (Shadow Mode)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      window_hours:
+        description: "Ventana retrospectiva de noticias en horas"
+        required: false
+        default: "168"
+      match_window_hours:
+        description: "Horizonte futuro de partidos con snapshot en horas"
+        required: false
+        default: "168"
+      publish_issue:
+        description: "Publicar/actualizar el boletín como GitHub Issue con etiqueta radar-pre-fecha"
+        type: boolean
+        required: false
+        default: false
+      dry_run:
+        description: "Solo generar resumen en Step Summary sin escribir en data-shadow"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: data-shadow-write
+  cancel-in-progress: false
+
+jobs:
+  radar:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout código (main)
+        uses: actions/checkout@v4
+
+      - name: Instalar uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sincronizar dependencias
+        run: uv sync --locked
+
+      - name: Preparar rama data-shadow
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p shadow_data
+          git -C shadow_data init
+          git -C shadow_data config user.name "github-actions[bot]"
+          git -C shadow_data config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C shadow_data remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if ! git -C shadow_data ls-remote --exit-code --heads origin data-shadow >/dev/null 2>&1; then
+            echo "La rama data-shadow aún no existe; nada que reportar."
+            exit 0
+          fi
+          git -C shadow_data fetch --depth 1 origin data-shadow
+          git -C shadow_data checkout -B data-shadow FETCH_HEAD
+
+      - name: Generar Boletín Radar Pre-Fecha (Markdown y HTML)
+        id: run_radar
+        env:
+          INPUT_WINDOW_HOURS: ${{ inputs.window_hours || '168' }}
+          INPUT_MATCH_WINDOW_HOURS: ${{ inputs.match_window_hours || '168' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -o pipefail
+          if [ ! -d shadow_data/.git ]; then
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            OUT_MD="radar_preview.md"
+            OUT_HTML="radar_preview.html"
+            ARCHIVE_ARGS=()
+          else
+            OUT_MD="shadow_data/reports/radar_latest.md"
+            OUT_HTML="shadow_data/reports/radar_latest.html"
+            ARCHIVE_ARGS=(--archive-dir shadow_data/reports)
+          fi
+
+          uv run python -m reportes.radar \
+            --events-input shadow_data/interim/eventos_deduplicados.jsonl \
+            --predictions-input shadow_data/processed/predicciones_shadow.jsonl \
+            --output-md "$OUT_MD" \
+            --output-html "$OUT_HTML" \
+            --window-hours "$INPUT_WINDOW_HOURS" \
+            --match-window-hours "$INPUT_MATCH_WINDOW_HOURS" \
+            "${ARCHIVE_ARGS[@]}"
+
+          cat "$OUT_MD" >> "$GITHUB_STEP_SUMMARY"
+          echo "report_md=$OUT_MD" >> "$GITHUB_OUTPUT"
+
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_push=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publicar boletín como GitHub Issue (opcional)
+        if: inputs.publish_issue == true && steps.run_radar.outputs.report_md != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPORT_MD: ${{ steps.run_radar.outputs.report_md }}
+        run: |
+          FECHA=$(date -u +'%Y-%m-%d')
+          TITULO="📡 Radar Pre-Fecha — Primera División Chile (${FECHA})"
+          gh label create "radar-pre-fecha" --color "0E8A16" --description "Boletín automático del Radar de Inteligencia Deportiva" --force || true
+          EXISTING=$(gh issue list --label "radar-pre-fecha" --state open --json number,title --jq "map(select(.title == \"${TITULO}\")) | .[0].number // empty")
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file "$REPORT_MD"
+          else
+            gh issue create --title "$TITULO" --label "radar-pre-fecha" --body-file "$REPORT_MD"
+          fi
+
+      - name: Persistir boletines en rama data-shadow
+        if: steps.run_radar.outputs.should_push == 'true'
+        run: |
+          if [ -z "$(git -C shadow_data status --porcelain)" ]; then
+            echo "Sin cambios en el boletín; no se crea commit."
+            exit 0
+          fi
+          TS_UTC=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          git -C shadow_data add -A
+          git -C shadow_data commit -m "chore(reportes): update radar pre-fecha ${TS_UTC}"
+          git -C shadow_data push -u origin data-shadow

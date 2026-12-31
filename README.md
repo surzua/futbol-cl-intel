@@ -87,7 +87,8 @@ futbol-cl-intel/
 │   ├── ci.yml                  # CI: ruff lint/format + pytest con uv
 │   ├── capture-rss.yml         # Captura RSS append-only hacia rama data-shadow
 │   ├── extract-news.yml        # Extracción LLM incremental encadenada a capture-rss
-│   └── freeze-snapshots.yml    # Congelamiento automático de snapshots T-24h / T-45m
+│   ├── freeze-snapshots.yml    # Congelamiento automático de snapshots T-24h / T-45m
+│   └── radar-report.yml        # Boletín pre-fecha MD/HTML en Step Summary, data-shadow e Issue
 ├── docs/
 │   ├── IDEA_PROYECTO.md        # Fuente de verdad de arquitectura y matemática
 │   └── ROADMAP.md              # Plan operativo por fases y sesiones de trabajo
@@ -115,11 +116,13 @@ futbol-cl-intel/
 │   ├── modelo/
 │   │   ├── dixon_coles.py      # Modelo baseline Dixon-Coles MLE + factores CL
 │   │   └── ajuste.py           # Ajuste log-lineal tanh + matriz Poisson bivariada
-│   └── evaluacion/
-│       ├── metricas.py         # Log-Loss, Brier, RPS y devig 1X2 (potencia/prop.)
-│       ├── validacion.py       # Validación walk-forward cronológica y ablación base
-│       └── calibracion.py      # Calibración regularizada L2 (α_XI, τ) y ablación multimodal
-├── tests/                      # 14 módulos de pruebas unitarias e integración
+│   ├── evaluacion/
+│   │   ├── metricas.py         # Log-Loss, Brier, RPS y devig 1X2 (potencia/prop.)
+│   │   ├── validacion.py       # Validación walk-forward cronológica y ablación base
+│   │   └── calibracion.py      # Calibración regularizada L2 (α_XI, τ) y ablación multimodal
+│   └── reportes/
+│       └── radar.py            # Producto 1: boletín pre-fecha MD/HTML + asimetría mediática
+├── tests/                      # 15 módulos de pruebas unitarias e integración
 ├── Makefile                    # Atajos de desarrollo, benchmark y captura RSS
 ├── pyproject.toml              # Dependencias y configuración (uv, pytest, ruff)
 └── .env.example                # Plantilla de credenciales locales
@@ -156,6 +159,7 @@ make check
 | `make extract-news` | Ejecuta la extracción LLM incremental sobre artículos pendientes |
 | `make freeze-snapshots-dry-run` | Simula el orquestador de snapshots `T-24h` / `T-45m` sin escribir en disco |
 | `make freeze-snapshots` | Ejecuta el orquestador y congela snapshots inmutables + predicciones *shadow* |
+| `make radar-report` | Genera el boletín pre-fecha en Markdown y HTML (`data/reports/radar_latest.*`) |
 | `make clean` | Limpia cachés temporales de `pytest` y `ruff` |
 
 ### Configuración de entorno (opcional para extracción LLM)
@@ -220,5 +224,5 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 | **Orquestación de fixtures y cortes** | Runner CLI (`features.runner`) + workflow (`freeze-snapshots.yml`) para congelar automáticamente snapshots `T-24h` y `T-45m` con planillas ESPN `summary` | ✅ Implementado (listo para fecha 2027) |
 | **Datos de jugadores (`δ_XI`) y xG** | Conector de métricas individuales por 90 min (`PerfilJugadorXI`) y xG/xGA por partido | ⏳ Pendiente |
 | **Cuotas de cierre 1X2** | Registro automatizado de cuotas de cierre para benchmark contra probabilidades *devig* reales | ⏳ Pendiente |
-| **Radar de inteligencia (Producto 1)** | Boletín/dashboard pre-fecha con alertas confirmadas (`c_e = 1`), bajas y comparativa base vs. ajustada | ⏳ Pendiente |
+| **Radar de inteligencia (Producto 1)** | Boletín pre-fecha MD/HTML (`reportes.radar` + `radar-report.yml`) con alertas confirmadas (`c_e = 1`), rumores aparte, 1X2 base vs. ajustada y diagnóstico de asimetría mediática | ✅ Completado |
 | **Calibración empírica L2** | Acumular $\ge 100$ partidos en *shadow mode* y ejecutar ablación multimodal real (`Baseline` vs `T-24h` vs `T-45m` vs mercado) | ⏳ Pendiente |

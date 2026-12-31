@@ -54,11 +54,17 @@ jobs:
       - name: Sincronizar dependencias
         run: uv sync --locked
 
+      - name: Calcular año UTC para clave de caché
+        id: meta
+        run: echo "year=$(date -u +'%Y')" >> "$GITHUB_OUTPUT"
+
       - name: Cachear payloads históricos ESPN
         uses: actions/cache@v4
         with:
           path: data/raw/espn
-          key: espn-chi1-raw-${{ runner.os }}
+          key: espn-chi1-raw-${{ runner.os }}-${{ steps.meta.outputs.year }}
+          restore-keys: |
+            espn-chi1-raw-${{ runner.os }}-
 
       - name: Preparar rama data-shadow
         env:

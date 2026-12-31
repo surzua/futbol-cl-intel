@@ -803,6 +803,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     connector = ESPNChileConnector(
         cache_dir=args.cache_dir,
         timeout_seconds=args.timeout,
+        refrescar_cache_incompleto=True,
     )
     store = TemporalFeatureStore(args.snapshots_dir)
 

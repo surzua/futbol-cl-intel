@@ -307,3 +307,87 @@ class TestParserFixturesYLineupsESPN:
         alineacion = conector.fetch_lineup("1002", usar_cache=True)
         assert alineacion.confirmada is True
         assert alineacion.home_team == "Colo-Colo"
+
+    def test_refrescar_cache_incompleto_reemplaza_payload_con_partidos_pendientes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import json
+
+        # Caché incompleto (tiene un partido STATUS_SCHEDULED)
+        cache_file = tmp_path / "espn_chi1_2025.json"
+        cache_file.write_text(json.dumps(_payload_espn_ejemplo()), encoding="utf-8")
+
+        payload_completo = {
+            "events": [
+                {
+                    "id": "1001",
+                    "date": "2025-02-15T21:00Z",
+                    "season": {"year": 2025},
+                    "competitions": [
+                        {
+                            "status": {"type": {"name": "STATUS_FULL_TIME", "completed": True}},
+                            "competitors": [
+                                {
+                                    "homeAway": "home",
+                                    "team": {"displayName": "Colo Colo"},
+                                    "score": "2",
+                                },
+                                {
+                                    "homeAway": "away",
+                                    "team": {"displayName": "Universidad de Chile"},
+                                    "score": "1",
+                                },
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "id": "1002",
+                    "date": "2025-02-16T18:00Z",
+                    "season": {"year": 2025},
+                    "competitions": [
+                        {
+                            "status": {"type": {"name": "STATUS_FULL_TIME", "completed": True}},
+                            "competitors": [
+                                {
+                                    "homeAway": "home",
+                                    "team": {"displayName": "Cobresal"},
+                                    "score": "3",
+                                },
+                                {
+                                    "homeAway": "away",
+                                    "team": {"displayName": "Everton CD"},
+                                    "score": "0",
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+
+        llamadas = 0
+
+        def _fake_descargar(self: ESPNChileConnector, url: str) -> dict[str, Any]:
+            nonlocal llamadas
+            llamadas += 1
+            return payload_completo
+
+        monkeypatch.setattr(ESPNChileConnector, "_descargar_json", _fake_descargar)
+
+        conector = ESPNChileConnector(
+            cache_dir=tmp_path,
+            estricto_catalogo=True,
+            refrescar_cache_incompleto=True,
+        )
+        # Primera lectura detecta partido pendiente en caché y refresca
+        regs1 = conector.fetch_season_records(2025, usar_cache=True)
+        assert llamadas == 1
+        assert len(regs1) == 2
+
+        # Segunda lectura ya encuentra todos finalizados y reutiliza caché (0 descargas)
+        regs2 = conector.fetch_season_records(2025, usar_cache=True)
+        assert llamadas == 1
+        assert len(regs2) == 2

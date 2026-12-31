@@ -572,6 +572,26 @@ def parsear_alineacion_espn(
     )
 
 
+def _payload_tiene_partidos_pendientes(payload: Mapping[str, Any]) -> bool:
+    """True si el payload ESPN está vacío o aún contiene partidos no finalizados."""
+    eventos = payload.get("events")
+    if not isinstance(eventos, list) or not eventos:
+        return True
+    for ev in eventos:
+        if not isinstance(ev, Mapping):
+            continue
+        competitions = ev.get("competitions") or []
+        if not competitions:
+            continue
+        status_type = competitions[0].get("status", {}).get("type", {})
+        estado = str(status_type.get("name", "")).strip()
+        state = str(status_type.get("state", "")).strip().lower()
+        completed = bool(status_type.get("completed", False))
+        if not completed and (estado in _ESTADOS_PROGRAMADOS or state in {"pre", "in"}):
+            return True
+    return False
+
+
 class ESPNChileConnector:
     """Conector gratuito a ESPN (`soccer/chi.1`) para resultados, fixtures y alineaciones."""
 
@@ -581,10 +601,12 @@ class ESPNChileConnector:
         cache_dir: Path | None = None,
         timeout_seconds: float = 20.0,
         estricto_catalogo: bool = False,
+        refrescar_cache_incompleto: bool = False,
     ) -> None:
         self.cache_dir = cache_dir
         self.timeout_seconds = float(timeout_seconds)
         self.estricto_catalogo = bool(estricto_catalogo)
+        self.refrescar_cache_incompleto = bool(refrescar_cache_incompleto)
 
     def _ruta_cache(self, year: int) -> Path | None:
         if self.cache_dir is None:
@@ -615,7 +637,11 @@ class ESPNChileConnector:
     def _descargar_payload_anio(self, year: int, *, usar_cache: bool = True) -> dict[str, Any]:
         ruta = self._ruta_cache(year)
         if usar_cache and ruta is not None and ruta.exists():
-            return json.loads(ruta.read_text(encoding="utf-8"))
+            cached: dict[str, Any] = json.loads(ruta.read_text(encoding="utf-8"))
+            if not self.refrescar_cache_incompleto or not _payload_tiene_partidos_pendientes(
+                cached
+            ):
+                return cached
 
         url = f"{ESPN_CHI1_SCOREBOARD_URL}?dates={year}&limit=500"
         payload = self._descargar_json(url)
