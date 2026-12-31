@@ -1,0 +1,570 @@
+"""Calibración regularizada de `(α_XI, τ)` y ablación multimodal (Vía C).
+
+Implementa la Sección 4 ("Calibración con pocos datos") y Sección 6 ("Vía C — Integración
+y ablación") de `docs/IDEA_PROYECTO.md`:
+    - Optimiza únicamente 2 hiperparámetros escalares (`alpha_xi` y `tau`) minimizando
+      Log-Loss fuera de muestra con penalización L2 hacia cero.
+    - Expone una bandera explícita `muestra_suficiente` respecto al umbral conservador de
+      100 partidos en *shadow mode*.
+    - Ejecuta ablación limpia sobre los mismos partidos comparando:
+      `Baseline` vs `T-24h` vs `T-45m` vs cuotas de cierre sin margen (*vig removed*).
+"""
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
+
+import numpy as np
+from scipy.optimize import minimize
+
+from evaluacion.metricas import (
+    MetodoDevig,
+    ResumenMetricas1X2,
+    log_loss_1x2,
+    remover_vig_1x2,
+    resultado_desde_goles,
+    resumen_evaluacion_1x2,
+)
+from features.schemas import HorizonteSnapshot, MatchSnapshot
+from modelo.ajuste import (
+    KAPPA_DEFAULT,
+    TAU_DEFAULT,
+    ajustar_snapshot,
+    calcular_matriz_poisson,
+)
+
+MIN_MUESTRAS_CALIBRACION_RECOMENDADAS: int = 100
+_PROBS_UNIFORME: tuple[float, float, float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+
+
+@dataclass(frozen=True, slots=True)
+class RegistroEvaluacionMultimodal:
+    """Partido finalizado emparejado con sus snapshots congelados y cuotas de cierre."""
+
+    match_id: str
+    kickoff_ts: datetime
+    home_goals: int
+    away_goals: int
+    rho: float = 0.0
+    snapshot_t24h: MatchSnapshot | None = None
+    snapshot_t45m: MatchSnapshot | None = None
+    cuotas_1x2: tuple[float, float, float] | None = None
+
+    def __post_init__(self) -> None:
+        if self.home_goals < 0 or self.away_goals < 0:
+            raise ValueError(
+                f"Los goles deben ser >= 0; recibido ({self.home_goals}, {self.away_goals})."
+            )
+        if self.snapshot_t24h is None and self.snapshot_t45m is None:
+            raise ValueError("Debe incluirse al menos `snapshot_t24h` o `snapshot_t45m`.")
+        if (
+            self.snapshot_t24h is not None
+            and self.snapshot_t24h.horizonte != HorizonteSnapshot.T_24H
+        ):
+            raise ValueError("snapshot_t24h debe tener horizonte T-24h.")
+        if (
+            self.snapshot_t45m is not None
+            and self.snapshot_t45m.horizonte != HorizonteSnapshot.T_45M
+        ):
+            raise ValueError("snapshot_t45m debe tener horizonte T-45m.")
+
+    def snapshot_para(self, horizonte: HorizonteSnapshot) -> MatchSnapshot | None:
+        """Retorna el snapshot correspondiente al horizonte solicitado."""
+        return self.snapshot_t24h if horizonte == HorizonteSnapshot.T_24H else self.snapshot_t45m
+
+    def snapshot_referencia_base(self) -> MatchSnapshot:
+        """Retorna cualquier snapshot disponible para leer `(lambda_h_base, lambda_a_base)`."""
+        snap = self.snapshot_t45m or self.snapshot_t24h
+        assert snap is not None
+        return snap
+
+
+@dataclass(frozen=True, slots=True)
+class ResultadoCalibracion:
+    """Resultado de la calibración regularizada L2 de `(alpha_xi, tau)`."""
+
+    alpha_xi: float
+    tau: float
+    n_partidos: int
+    muestra_suficiente: bool
+    log_loss_base: float
+    log_loss_calibrado: float
+    objetivo_regularizado: float
+    converged: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ResultadoAblacionMultimodal:
+    """Comparación justa entre Baseline, T-24h, T-45m y cuotas de mercado sin margen."""
+
+    n_partidos: int
+    alpha_xi: float
+    tau: float
+    metricas_baseline: ResumenMetricas1X2
+    metricas_t24h: ResumenMetricas1X2 | None
+    metricas_t45m: ResumenMetricas1X2 | None
+    metricas_mercado_potencia: ResumenMetricas1X2 | None
+    metricas_mercado_proporcional: ResumenMetricas1X2 | None
+    metricas_uniforme: ResumenMetricas1X2
+    delta_ll_t24h_vs_base: float | None
+    delta_ll_t45m_vs_base: float | None
+    delta_ll_t45m_vs_t24h: float | None
+    delta_ll_t45m_vs_mercado: float | None
+
+
+def _probs_desde_snapshot(
+    snap: MatchSnapshot,
+    *,
+    alpha_xi: float,
+    tau: float,
+    kappa: float,
+    rho: float,
+    max_goals: int,
+) -> tuple[float, float, float]:
+    tasas = ajustar_snapshot(snap, tau=tau, kappa=kappa, alpha_xi=alpha_xi)
+    return calcular_matriz_poisson(
+        tasas.lambda_h_adj,
+        tasas.lambda_a_adj,
+        max_goals=max_goals,
+        rho=rho,
+    ).probs_1x2
+
+
+def calibrar_hiperparametros_ajuste(
+    registros: Sequence[RegistroEvaluacionMultimodal],
+    *,
+    horizonte: HorizonteSnapshot = HorizonteSnapshot.T_45M,
+    l2_alpha: float = 0.05,
+    l2_tau: float = 0.50,
+    alpha_bounds: tuple[float, float] = (0.0, 2.0),
+    tau_bounds: tuple[float, float] = (0.0, 0.20),
+    kappa: float = KAPPA_DEFAULT,
+    max_goals: int = 10,
+    min_muestras_recomendadas: int = MIN_MUESTRAS_CALIBRACION_RECOMENDADAS,
+) -> ResultadoCalibracion:
+    """Optimiza `(alpha_xi, tau)` minimizando Log-Loss + penalización L2 hacia cero.
+
+    Los límites conservadores (`alpha_bounds`, `tau_bounds`) y la penalización L2
+    evitan sobreajustar la capa multimodal en muestras pequeñas de *shadow mode*.
+    """
+    if l2_alpha < 0.0 or l2_tau < 0.0:
+        raise ValueError("l2_alpha y l2_tau deben ser >= 0.")
+
+    validos = [r for r in registros if r.snapshot_para(horizonte) is not None]
+    if not validos:
+        raise ValueError(f"No hay registros con snapshot disponible para {horizonte.value}.")
+
+    outcomes = [int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in validos]
+    snaps = [r.snapshot_para(horizonte) for r in validos]
+
+    probs_base = [
+        _probs_desde_snapshot(
+            snap,
+            alpha_xi=0.0,
+            tau=0.0,
+            kappa=kappa,
+            rho=r.rho,
+            max_goals=max_goals,
+        )
+        for r, snap in zip(validos, snaps, strict=True)
+        if snap is not None
+    ]
+    ll_base = log_loss_1x2(probs_base, outcomes)
+
+    def objetivo(params: np.ndarray) -> float:
+        alpha_val = float(params[0])
+        tau_val = float(params[1])
+        probs = [
+            _probs_desde_snapshot(
+                snap,
+                alpha_xi=alpha_val,
+                tau=tau_val,
+                kappa=kappa,
+                rho=r.rho,
+                max_goals=max_goals,
+            )
+            for r, snap in zip(validos, snaps, strict=True)
+            if snap is not None
+        ]
+        ll = log_loss_1x2(probs, outcomes)
+        pen = 0.5 * l2_alpha * (alpha_val**2) + 0.5 * l2_tau * (tau_val**2)
+        return ll + pen
+
+    x0 = np.array(
+        [
+            min(max(0.5, alpha_bounds[0]), alpha_bounds[1]),
+            min(max(TAU_DEFAULT, tau_bounds[0]), tau_bounds[1]),
+        ],
+        dtype=np.float64,
+    )
+    res = minimize(
+        objetivo,
+        x0,
+        method="L-BFGS-B",
+        bounds=[alpha_bounds, tau_bounds],
+        options={"maxiter": 200, "ftol": 1e-9},
+    )
+
+    alpha_opt = float(res.x[0])
+    tau_opt = float(res.x[1])
+    probs_opt = [
+        _probs_desde_snapshot(
+            snap,
+            alpha_xi=alpha_opt,
+            tau=tau_opt,
+            kappa=kappa,
+            rho=r.rho,
+            max_goals=max_goals,
+        )
+        for r, snap in zip(validos, snaps, strict=True)
+        if snap is not None
+    ]
+    ll_opt = log_loss_1x2(probs_opt, outcomes)
+
+    return ResultadoCalibracion(
+        alpha_xi=alpha_opt,
+        tau=tau_opt,
+        n_partidos=len(validos),
+        muestra_suficiente=len(validos) >= min_muestras_recomendadas,
+        log_loss_base=ll_base,
+        log_loss_calibrado=ll_opt,
+        objetivo_regularizado=float(res.fun),
+        converged=bool(res.success),
+    )
+
+
+def calibrar_walk_forward_ajuste(
+    registros: Sequence[RegistroEvaluacionMultimodal],
+    *,
+    horizonte: HorizonteSnapshot = HorizonteSnapshot.T_45M,
+    min_entrenamiento: int = 80,
+    paso_recalibracion: int = 16,
+    l2_alpha: float = 0.05,
+    l2_tau: float = 0.50,
+    kappa: float = KAPPA_DEFAULT,
+    max_goals: int = 10,
+) -> tuple[ResumenMetricas1X2, ResumenMetricas1X2, list[tuple[float, float]]]:
+    """Evalúa fuera de muestra la calibración cronológica de `(alpha_xi, tau)`.
+
+    Retorna `(metricas_baseline_oos, metricas_calibrado_oos, historial_parametros)`
+    asegurando que cada bloque de evaluación usa solo parámetros ajustados con partidos
+    estrictamente anteriores (`kickoff_ts` previo).
+    """
+    validos = sorted(
+        (r for r in registros if r.snapshot_para(horizonte) is not None),
+        key=lambda r: (r.kickoff_ts, r.match_id),
+    )
+    if len(validos) <= min_entrenamiento:
+        raise ValueError(
+            f"Se requieren más de {min_entrenamiento} registros para walk-forward "
+            f"(recibidos {len(validos)})."
+        )
+    if paso_recalibracion < 1:
+        raise ValueError("paso_recalibracion debe ser >= 1.")
+
+    probs_base_oos: list[tuple[float, float, float]] = []
+    probs_cal_oos: list[tuple[float, float, float]] = []
+    outcomes_oos: list[int] = []
+    historial: list[tuple[float, float]] = []
+
+    for inicio in range(min_entrenamiento, len(validos), paso_recalibracion):
+        fin = min(inicio + paso_recalibracion, len(validos))
+        lote_eval = validos[inicio:fin]
+        corte_ts = lote_eval[0].kickoff_ts
+        entrenamiento = [r for r in validos[:inicio] if r.kickoff_ts < corte_ts]
+        if not entrenamiento:
+            continue
+
+        cal = calibrar_hiperparametros_ajuste(
+            entrenamiento,
+            horizonte=horizonte,
+            l2_alpha=l2_alpha,
+            l2_tau=l2_tau,
+            kappa=kappa,
+            max_goals=max_goals,
+        )
+        historial.append((cal.alpha_xi, cal.tau))
+
+        for reg in lote_eval:
+            snap = reg.snapshot_para(horizonte)
+            assert snap is not None
+            probs_base_oos.append(
+                _probs_desde_snapshot(
+                    snap,
+                    alpha_xi=0.0,
+                    tau=0.0,
+                    kappa=kappa,
+                    rho=reg.rho,
+                    max_goals=max_goals,
+                )
+            )
+            probs_cal_oos.append(
+                _probs_desde_snapshot(
+                    snap,
+                    alpha_xi=cal.alpha_xi,
+                    tau=cal.tau,
+                    kappa=kappa,
+                    rho=reg.rho,
+                    max_goals=max_goals,
+                )
+            )
+            outcomes_oos.append(int(resultado_desde_goles(reg.home_goals, reg.away_goals)))
+
+    if not outcomes_oos:
+        raise ValueError(
+            "No se generaron predicciones fuera de muestra en calibración walk-forward."
+        )
+
+    return (
+        resumen_evaluacion_1x2(probs_base_oos, outcomes_oos),
+        resumen_evaluacion_1x2(probs_cal_oos, outcomes_oos),
+        historial,
+    )
+
+
+def ejecutar_ablacion_multimodal(
+    registros: Sequence[RegistroEvaluacionMultimodal],
+    *,
+    alpha_xi: float = 1.0,
+    tau: float = TAU_DEFAULT,
+    kappa: float = KAPPA_DEFAULT,
+    max_goals: int = 10,
+) -> ResultadoAblacionMultimodal:
+    """Ejecuta pruebas de ablación `Baseline` vs `T-24h` vs `T-45m` vs mercado *devig*."""
+    if not registros:
+        raise ValueError("Se requiere al menos un registro para ejecutar la ablación.")
+    if not math.isfinite(alpha_xi) or alpha_xi < 0.0:
+        raise ValueError(f"alpha_xi debe ser finito y >= 0; recibido {alpha_xi}.")
+    if not math.isfinite(tau) or tau < 0.0:
+        raise ValueError(f"tau debe ser finito y >= 0; recibido {tau}.")
+
+    outcomes = [int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in registros]
+
+    probs_base = [
+        _probs_desde_snapshot(
+            r.snapshot_referencia_base(),
+            alpha_xi=0.0,
+            tau=0.0,
+            kappa=kappa,
+            rho=r.rho,
+            max_goals=max_goals,
+        )
+        for r in registros
+    ]
+    met_base = resumen_evaluacion_1x2(probs_base, outcomes)
+    met_unif = resumen_evaluacion_1x2([_PROBS_UNIFORME] * len(registros), outcomes)
+
+    # T-24h
+    regs_24 = [r for r in registros if r.snapshot_t24h is not None]
+    met_24: ResumenMetricas1X2 | None = None
+    delta_24_vs_base: float | None = None
+    if regs_24:
+        out_24 = [int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in regs_24]
+        p_24 = [
+            _probs_desde_snapshot(
+                r.snapshot_t24h,
+                alpha_xi=alpha_xi,
+                tau=tau,
+                kappa=kappa,
+                rho=r.rho,
+                max_goals=max_goals,
+            )
+            for r in regs_24
+            if r.snapshot_t24h is not None
+        ]
+        p_base_24 = [
+            _probs_desde_snapshot(
+                r.snapshot_t24h,
+                alpha_xi=0.0,
+                tau=0.0,
+                kappa=kappa,
+                rho=r.rho,
+                max_goals=max_goals,
+            )
+            for r in regs_24
+            if r.snapshot_t24h is not None
+        ]
+        met_24 = resumen_evaluacion_1x2(p_24, out_24)
+        delta_24_vs_base = met_24.log_loss - log_loss_1x2(p_base_24, out_24)
+
+    # T-45m
+    regs_45 = [r for r in registros if r.snapshot_t45m is not None]
+    met_45: ResumenMetricas1X2 | None = None
+    delta_45_vs_base: float | None = None
+    if regs_45:
+        out_45 = [int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in regs_45]
+        p_45 = [
+            _probs_desde_snapshot(
+                r.snapshot_t45m,
+                alpha_xi=alpha_xi,
+                tau=tau,
+                kappa=kappa,
+                rho=r.rho,
+                max_goals=max_goals,
+            )
+            for r in regs_45
+            if r.snapshot_t45m is not None
+        ]
+        p_base_45 = [
+            _probs_desde_snapshot(
+                r.snapshot_t45m,
+                alpha_xi=0.0,
+                tau=0.0,
+                kappa=kappa,
+                rho=r.rho,
+                max_goals=max_goals,
+            )
+            for r in regs_45
+            if r.snapshot_t45m is not None
+        ]
+        met_45 = resumen_evaluacion_1x2(p_45, out_45)
+        delta_45_vs_base = met_45.log_loss - log_loss_1x2(p_base_45, out_45)
+
+    # Comparación directa T-45m vs T-24h en partidos con ambos horizontes
+    regs_ambos = [
+        r for r in registros if r.snapshot_t24h is not None and r.snapshot_t45m is not None
+    ]
+    delta_45_vs_24: float | None = None
+    if regs_ambos:
+        out_ambos = [int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in regs_ambos]
+        ll_24_a = log_loss_1x2(
+            [
+                _probs_desde_snapshot(
+                    r.snapshot_t24h,
+                    alpha_xi=alpha_xi,
+                    tau=tau,
+                    kappa=kappa,
+                    rho=r.rho,
+                    max_goals=max_goals,
+                )
+                for r in regs_ambos
+                if r.snapshot_t24h is not None
+            ],
+            out_ambos,
+        )
+        ll_45_a = log_loss_1x2(
+            [
+                _probs_desde_snapshot(
+                    r.snapshot_t45m,
+                    alpha_xi=alpha_xi,
+                    tau=tau,
+                    kappa=kappa,
+                    rho=r.rho,
+                    max_goals=max_goals,
+                )
+                for r in regs_ambos
+                if r.snapshot_t45m is not None
+            ],
+            out_ambos,
+        )
+        delta_45_vs_24 = ll_45_a - ll_24_a
+
+    # Mercado devig
+    regs_mkt = [r for r in registros if r.cuotas_1x2 is not None]
+    met_mkt_pow: ResumenMetricas1X2 | None = None
+    met_mkt_prop: ResumenMetricas1X2 | None = None
+    delta_45_vs_mkt: float | None = None
+    if regs_mkt:
+        out_mkt = [int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in regs_mkt]
+        met_mkt_pow = resumen_evaluacion_1x2(
+            [
+                remover_vig_1x2(r.cuotas_1x2, metodo=MetodoDevig.POTENCIA)
+                for r in regs_mkt
+                if r.cuotas_1x2 is not None
+            ],
+            out_mkt,
+        )
+        met_mkt_prop = resumen_evaluacion_1x2(
+            [
+                remover_vig_1x2(r.cuotas_1x2, metodo=MetodoDevig.PROPORCIONAL)
+                for r in regs_mkt
+                if r.cuotas_1x2 is not None
+            ],
+            out_mkt,
+        )
+        regs_45_mkt = [r for r in regs_mkt if r.snapshot_t45m is not None]
+        if regs_45_mkt:
+            out_45_mkt = [
+                int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in regs_45_mkt
+            ]
+            ll_45_m = log_loss_1x2(
+                [
+                    _probs_desde_snapshot(
+                        r.snapshot_t45m,
+                        alpha_xi=alpha_xi,
+                        tau=tau,
+                        kappa=kappa,
+                        rho=r.rho,
+                        max_goals=max_goals,
+                    )
+                    for r in regs_45_mkt
+                    if r.snapshot_t45m is not None
+                ],
+                out_45_mkt,
+            )
+            ll_mkt_m = log_loss_1x2(
+                [
+                    remover_vig_1x2(r.cuotas_1x2, metodo=MetodoDevig.POTENCIA)
+                    for r in regs_45_mkt
+                    if r.cuotas_1x2 is not None
+                ],
+                out_45_mkt,
+            )
+            delta_45_vs_mkt = ll_45_m - ll_mkt_m
+
+    return ResultadoAblacionMultimodal(
+        n_partidos=len(registros),
+        alpha_xi=alpha_xi,
+        tau=tau,
+        metricas_baseline=met_base,
+        metricas_t24h=met_24,
+        metricas_t45m=met_45,
+        metricas_mercado_potencia=met_mkt_pow,
+        metricas_mercado_proporcional=met_mkt_prop,
+        metricas_uniforme=met_unif,
+        delta_ll_t24h_vs_base=delta_24_vs_base,
+        delta_ll_t45m_vs_base=delta_45_vs_base,
+        delta_ll_t45m_vs_t24h=delta_45_vs_24,
+        delta_ll_t45m_vs_mercado=delta_45_vs_mkt,
+    )
+
+
+def formatear_reporte_ablacion_multimodal(ablacion: ResultadoAblacionMultimodal) -> str:
+    """Formatea los resultados de ablación multimodal en una tabla Markdown compacta."""
+    lineas = [
+        "| Variante | N | Log-Loss | Brier | RPS | Acc | ΔLL vs Baseline |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    b = ablacion.metricas_baseline
+    lineas.append(
+        f"| baseline | {b.n_partidos} | {b.log_loss:.4f} | {b.brier_score:.4f} | "
+        f"{b.rps:.4f} | {b.accuracy:.3f} | +0.0000 |"
+    )
+    if ablacion.metricas_t24h is not None:
+        m = ablacion.metricas_t24h
+        d = ablacion.delta_ll_t24h_vs_base or 0.0
+        lineas.append(
+            f"| T-24h | {m.n_partidos} | {m.log_loss:.4f} | {m.brier_score:.4f} | "
+            f"{m.rps:.4f} | {m.accuracy:.3f} | {d:+.4f} |"
+        )
+    if ablacion.metricas_t45m is not None:
+        m = ablacion.metricas_t45m
+        d = ablacion.delta_ll_t45m_vs_base or 0.0
+        lineas.append(
+            f"| T-45m | {m.n_partidos} | {m.log_loss:.4f} | {m.brier_score:.4f} | "
+            f"{m.rps:.4f} | {m.accuracy:.3f} | {d:+.4f} |"
+        )
+    if ablacion.metricas_mercado_potencia is not None:
+        mk = ablacion.metricas_mercado_potencia
+        lineas.append(
+            f"| mercado_devig_potencia | {mk.n_partidos} | {mk.log_loss:.4f} | "
+            f"{mk.brier_score:.4f} | {mk.rps:.4f} | {mk.accuracy:.3f} | "
+            f"{mk.log_loss - b.log_loss:+.4f} |"
+        )
+    u = ablacion.metricas_uniforme
+    lineas.append(
+        f"| uniforme_1x2 | {u.n_partidos} | {u.log_loss:.4f} | {u.brier_score:.4f} | "
+        f"{u.rps:.4f} | {u.accuracy:.3f} | {u.log_loss - b.log_loss:+.4f} |"
+    )
+    return "\n".join(lineas)

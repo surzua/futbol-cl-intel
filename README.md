@@ -134,4 +134,4 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 | **Base** | Estructura modular (`uv`), contratos Pydantic (`NewsEvent`, `MatchSnapshot`), ajuste `tanh` + matriz Poisson y tests | ✅ Completado |
 | **Vía A** | Catálogo canónico, conector histórico ESPN (`chi.1`) + CSV, métricas 1X2 + *devig*, Dixon-Coles MLE y validación *walk-forward* con ablación (`make benchmark`) | ✅ Completado |
 | **Vía B** | Capturador RSS append-only (`make capture-rss`), pre-filtro + extractor LLM estructurado, deduplicación con fusión de fuentes (`c_e = 1`) y `TemporalFeatureStore` inmutable | ✅ Completado |
-| **Vía C** | Cálculo de $\delta_{\text{XI}}$, integración multimodal y ablación (`Baseline` vs `T-24h` vs `T-45m` vs cuotas sin margen) | 🚧 Próximo |
+| **Vía C** | Cálculo de $\delta_{\text{XI}}$ (`T-24h` / `T-45m`), orquestador *shadow mode* sin doble conteo, calibración regularizada L2 de $(\alpha_{\text{XI}}, \tau)$ y ablación multimodal (`Baseline` vs `T-24h` vs `T-45m` vs mercado *devig*) | ✅ Completado |

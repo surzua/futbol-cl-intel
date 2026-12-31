@@ -1,0 +1,180 @@
+"""Pruebas unitarias para cálculo de `δ_XI` y mapeo de noticias/planilla oficial."""
+
+import math
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from features.delta_xi import (
+    AusenciaXI,
+    PerfilJugadorXI,
+    calcular_delta_xi,
+    construir_ausencias_desde_eventos,
+)
+from noticias.schemas import CategoriaEvento, NewsEvent
+
+
+def _plantel_colo_colo() -> list[PerfilJugadorXI]:
+    return [
+        PerfilJugadorXI(
+            jugador="Arturo Vidal",
+            equipo="Colo-Colo",
+            valor_of=0.32,
+            valor_def=0.22,
+            reemplazo_valor_of=0.14,
+            reemplazo_valor_def=0.16,
+        ),
+        PerfilJugadorXI(
+            jugador="Maximiliano Falcón",
+            equipo="Colo-Colo",
+            valor_of=0.05,
+            valor_def=0.35,
+            reemplazo_valor_of=0.04,
+            reemplazo_valor_def=0.15,
+        ),
+        PerfilJugadorXI(
+            jugador="Javier Correa",
+            equipo="Colo-Colo",
+            valor_of=0.45,
+            valor_def=0.05,
+            reemplazo_valor_of=0.25,
+            reemplazo_valor_def=0.05,
+        ),
+    ]
+
+
+class TestCalcularDeltaXI:
+    """Valida la fórmula exacta δ_XI = -sum(p_i * (v_i - v_reemplazo))."""
+
+    def test_formula_y_signos_ofensivo_defensivo(self) -> None:
+        ausencias = [
+            AusenciaXI(
+                jugador="Delantero Estrella",
+                p_ausencia=1.0,
+                valor_titular_of=0.50,
+                valor_reemplazo_of=0.20,
+                valor_titular_def=0.05,
+                valor_reemplazo_def=0.05,
+            ),
+            AusenciaXI(
+                jugador="Central Titular",
+                p_ausencia=0.5,
+                valor_titular_of=0.06,
+                valor_reemplazo_of=0.04,
+                valor_titular_def=0.40,
+                valor_reemplazo_def=0.20,
+            ),
+        ]
+
+        delta_of, delta_def = calcular_delta_xi(ausencias)
+        # -1.0 * (0.50 - 0.20) - 0.5 * (0.06 - 0.04) = -0.31
+        assert math.isclose(delta_of, -0.31, abs_tol=1e-12)
+        # -1.0 * 0.0 - 0.5 * (0.40 - 0.20) = -0.10
+        assert math.isclose(delta_def, -0.10, abs_tol=1e-12)
+
+    def test_sin_ausencias_retorna_cero_y_valida_rangos(self) -> None:
+        assert calcular_delta_xi([]) == (0.0, 0.0)
+        with pytest.raises(ValueError, match="p_ausencia"):
+            AusenciaXI("Jugador", 1.5, 0.3, 0.1, 0.2, 0.1)
+
+
+class TestConstruirAusenciasDesdeEventosYPlanilla:
+    """Valida modo T-24h (probabilístico), modo T-45m (colapso binario) y anti-leakage."""
+
+    def test_modo_t24h_usa_probabilidad_mas_reciente_y_filtra_rumores(self) -> None:
+        cutoff = datetime(2026, 4, 10, 20, 0, tzinfo=UTC)
+        plantel = _plantel_colo_colo()
+
+        # Dos reportes sobre Vidal: primero duda (0.5), luego baja confirmada (1.0)
+        ev_duda = NewsEvent(
+            categoria=CategoriaEvento.DUDA_FISICA,
+            equipo="Colo Colo",
+            jugador="Vidal",
+            p_ausencia=0.5,
+            fuentes=["AlAireLibre", "Emol Deportes"],
+            timestamp_utc=cutoff - timedelta(hours=12),
+            resumen="Molestia física en duda.",
+        )
+        ev_baja = NewsEvent(
+            categoria=CategoriaEvento.BAJA_FISICA,
+            equipo="Colo-Colo",
+            jugador="Arturo Vidal",
+            p_ausencia=0.9,
+            fuentes=["AlAireLibre", "En Cancha"],
+            timestamp_utc=cutoff - timedelta(hours=2),
+            resumen="Prácticamente descartado por desgarro.",
+        )
+        # Rumor no confirmado sobre Correa (c_e = 0) debe ignorarse
+        ev_rumor = NewsEvent(
+            categoria=CategoriaEvento.DUDA_FISICA,
+            equipo="Colo-Colo",
+            jugador="Javier Correa",
+            p_ausencia=0.6,
+            fuentes=["RedGol"],
+            timestamp_utc=cutoff - timedelta(hours=1),
+            resumen="Rumor de una sola fuente.",
+        )
+
+        ausencias, cubiertos = construir_ausencias_desde_eventos(
+            equipo="Colo-Colo",
+            plantel=plantel,
+            eventos=[ev_duda, ev_baja, ev_rumor],
+            cutoff_ts=cutoff,
+        )
+
+        assert len(ausencias) == 1
+        assert ausencias[0].jugador == "Arturo Vidal"
+        assert math.isclose(ausencias[0].p_ausencia, 0.9, abs_tol=1e-12)
+        assert len(cubiertos) == 2
+
+    def test_modo_t45m_planilla_oficial_colapsa_incertidumbre_a_cero_o_uno(self) -> None:
+        cutoff = datetime(2026, 4, 11, 19, 15, tzinfo=UTC)
+        plantel = _plantel_colo_colo()
+
+        # En la planilla confirmada juega Vidal y Correa, pero NO juega Falcón
+        planilla = ["A. Vidal", "Javier Correa", "Brayan Cortés"]
+        ev_previo_vidal = NewsEvent(
+            categoria=CategoriaEvento.DUDA_FISICA,
+            equipo="Colo-Colo",
+            jugador="Arturo Vidal",
+            p_ausencia=0.5,
+            fuentes=["AlAireLibre", "Emol Deportes"],
+            timestamp_utc=cutoff - timedelta(hours=20),
+            resumen="Era duda pero finalmente entra en la planilla oficial.",
+        )
+
+        ausencias, cubiertos = construir_ausencias_desde_eventos(
+            equipo="Colo-Colo",
+            plantel=plantel,
+            eventos=[ev_previo_vidal],
+            cutoff_ts=cutoff,
+            planilla_confirmada=planilla,
+        )
+
+        # Solo Falcón ausente con p_ausencia = 1.0 exacto; Vidal recuperado sale de ausencias
+        assert len(ausencias) == 1
+        assert ausencias[0].jugador == "Maximiliano Falcón"
+        assert ausencias[0].p_ausencia == 1.0
+        # El evento previo de Vidal queda marcado como cubierto para no doble-contarse en S_news
+        assert cubiertos == [ev_previo_vidal]
+
+    def test_rechaza_evento_posterior_a_cutoff_ts(self) -> None:
+        cutoff = datetime(2026, 4, 10, 20, 0, tzinfo=UTC)
+        ev_futuro = NewsEvent(
+            categoria=CategoriaEvento.SUSPENSION,
+            equipo="Colo-Colo",
+            jugador="Arturo Vidal",
+            p_ausencia=1.0,
+            fuentes=["ANFP"],
+            fuente_oficial=True,
+            timestamp_utc=cutoff + timedelta(minutes=5),
+            resumen="Evento futuro.",
+        )
+        with pytest.raises(ValueError, match="data leakage"):
+            construir_ausencias_desde_eventos(
+                equipo="Colo-Colo",
+                plantel=_plantel_colo_colo(),
+                eventos=[ev_futuro],
+                cutoff_ts=cutoff,
+                strict_cutoff=True,
+            )
