@@ -1,0 +1,128 @@
+# 🗺️ Roadmap de Trabajo — `futbol-cl-intel`
+
+Plan operativo para llevar el pipeline desde el **core implementado + captura RSS activa** hasta un sistema *end-to-end* en producción en *shadow mode* (acumulando snapshots reales `T-24h` y `T-45m`, alertas pre-fecha y benchmark contra cuotas de cierre).
+
+> 📖 Arquitectura y matemática base: [`docs/IDEA_PROYECTO.md`](IDEA_PROYECTO.md)
+
+---
+
+## ✅ Línea base completada
+
+Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
+
+* **Vías A, B y C implementadas y probadas** (`104 tests`, `ruff` limpio, CI en `.github/workflows/ci.yml`).
+* **Baseline walk-forward validado** sobre 1.200 partidos ESPN `chi.1` (2022–2026; Log-Loss `1.0489` vs uniforme `1.0986`).
+* **Captura RSS *shadow mode* en operación:** `cron-job.org` → `.github/workflows/capture-rss.yml` → rama huérfana *append-only* `data-shadow` (`rss/noticias_raw.jsonl`, 6 medios chilenos).
+
+---
+
+## 🔄 Fases pendientes (por sesiones de trabajo)
+
+### Fase 1 — Extractor LLM incremental y limpieza del pre-filtro *(Prioridad alta)*
+
+**Objetivo:** transformar las noticias crudas acumuladas en `data-shadow` en eventos estructurados y deduplicados (`NewsEvent`, `c_e ∈ {0, 1}`) sin reprocesar artículos ya evaluados ni gastar tokens en notas viejas.
+
+* **Prerrequisitos:** definir proveedor y modelo económico con salida JSON estructurada (`LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL` en `.env` local y GitHub Secrets).
+* **Tareas:**
+  * [ ] Agregar filtro de antigüedad máxima en `src/noticias/extractor.py` (ej. descartar notas con `published_at_utc` mayor a 14 días respecto a `fetched_at_utc`, para evitar artículos históricos antiguos captados por RSS).
+  * [ ] Afinar `_KEYWORDS_SENAL_RE` en `src/noticias/extractor.py` para reducir falsos positivos evidentes (p. ej. notas de mercado/fichajes o crónicas históricas) manteniendo alto *recall*.
+  * [ ] Implementar estado incremental de procesamiento (`processed_item_ids` / cursor persistido) para procesar únicamente artículos nuevos desde `noticias_raw.jsonl` y fusionar eventos nuevos con la ventana reciente de `eventos_deduplicados.jsonl` (72h).
+  * [ ] Agregar tests unitarios para el cursor incremental y el filtro de antigüedad en `tests/test_extractor.py`.
+  * [ ] Crear workflow o paso automatizado (en `.github/workflows/`) que ejecute la extracción incremental y persista `interim/eventos_deduplicados.jsonl` en la rama `data-shadow`.
+  * [ ] Agregar atajo `make pull-shadow-all` (o ampliar `make pull-shadow-rss`) en `Makefile` para traer noticias crudas + eventos deduplicados en local.
+* **Criterio de terminado:** tras correr el extractor sobre `data-shadow`, `eventos_deduplicados.jsonl` contiene `NewsEvent` válidos con trazabilidad de fuentes, una segunda ejecución sobre los mismos artículos realiza `0` llamadas al LLM, y se observan eventos confirmados (`c_e = 1`) reales.
+
+---
+
+### Fase 2 — Orquestador de calendario y congelamiento automático de snapshots (`T-24h` / `T-45m`) *(Prioridad alta)*
+
+**Objetivo:** empezar a acumular los 100–150 partidos reales en *shadow mode* con cortes estrictos anti-*leakage* (`T-24h` y `T-45m`).
+
+* **Prerrequisitos:** Fase 1 operativa (o al menos eventos `NewsEvent` disponibles; si aún no existe Fase 3, $\delta_{\text{XI}}$ arranca en `0.0` y se va enriqueciendo después).
+* **Tareas:**
+  * [ ] Extender `src/ingesta/stats.py` para consultar **próximos fixtures programados** (`kickoff_ts` en UTC, local y visita normalizados contra `ingesta.catalogo`) además de partidos finalizados.
+  * [ ] Verificar y conectar la lectura de **alineaciones oficiales confirmadas** (~45–60 min antes del pitazo) desde el endpoint de *summary/lineups* de ESPN `chi.1` (o definir conector alternativo en `StatsConnector`).
+  * [ ] Crear un runner CLI (p. ej. `src/features/runner.py`) que:
+    * Actualice partidos finalizados de la temporada en curso y reentrene `DixonColesModel`.
+    * Detecte partidos que entren en ventana `T-24h` (ej. 12h–26h antes del kickoff) y congele su `MatchSnapshot` en `TemporalFeatureStore` si no existe aún.
+    * Detecte partidos en ventana `T-45m` (ej. 15m–75m antes del kickoff) y congele el snapshot final colapsando la incertidumbre con la planilla oficial cuando esté disponible.
+  * [ ] Automatizar el runner vía GitHub Actions (`workflow_dispatch` / `cron-job.org`) persistiendo `processed/snapshots/` y predicciones congeladas en la rama `data-shadow`.
+  * [ ] Agregar pruebas de integración para selección de ventanas temporales e idempotencia (nunca sobrescribir un snapshot ya congelado).
+* **Criterio de terminado:** al menos una fecha completa de Primera División queda registrada automáticamente en `data-shadow` con snapshots inmutables `T-24h` y `T-45m` generados antes de cada `kickoff_ts`.
+
+---
+
+### Fase 3 — Producto 1: Radar de Inteligencia Deportiva pre-fecha *(Alto valor inmediato)*
+
+**Objetivo:** materializar el primer producto del proyecto (útil desde el día 1, incluso antes de calibrar el modelo multimodal) con reportes claros y accionables por fecha.
+
+* **Prerrequisitos:** Fases 1 y 2 funcionando (o Fase 1 como versión mínima del radar de noticias).
+* **Tareas:**
+  * [ ] Crear un generador de reporte pre-fecha (p. ej. `src/reportes/radar.py`) en Markdown/HTML que resuma por partido:
+    * Eventos confirmados (`c_e = 1`) y rumores no confirmados (`c_e = 0`, marcados aparte) agrupados por club y categoría.
+    * Probabilidades 1X2 base (`Dixon-Coles`) vs. ajustadas (`T-24h` / `T-45m`) y marcador más probable.
+    * Diagnóstico de asimetría mediática (cobertura de los 3 grandes vs. resto de la liga).
+  * [ ] Definir canal de entrega automática (ej. GitHub Issue/Summary semanal, archivo en `data-shadow`, notificación por Telegram/Discord o vista ligera en Streamlit).
+  * [ ] Añadir comando `make radar-report` en `Makefile`.
+* **Criterio de terminado:** cada fecha genera automáticamente un boletín legible previo a los partidos sin intervención manual.
+
+---
+
+### Fase 4 — Conector de cuotas de cierre 1X2 (Benchmark duro del mercado) *(Prioridad media)*
+
+**Objetivo:** habilitar la comparación real contra probabilidades implícitas del mercado sin margen (*vig removed*) en `make benchmark` y en la ablación multimodal.
+
+* **Prerrequisitos:** elegir fuente de cuotas (p. ej. The Odds API free tier, API-Football odds o registro automatizado en el corte `T-45m`).
+* **Tareas:**
+  * [ ] Implementar conector de cuotas 1X2 pre-partido en `src/ingesta/odds.py` (normalizado a `match_id` / clubes canónicos y timestamp UTC).
+  * [ ] Congelar cuotas en los cortes `T-24h` y `T-45m` (cierre) junto a los snapshots en `data-shadow`.
+  * [ ] Conectar las cuotas capturadas al flujo de `RegistroEvaluacionMultimodal` en `src/evaluacion/calibracion.py`.
+  * [ ] Enriquecer (si hay fuente histórica gratuita/CSV) el dataset histórico 2022–2026 para activar `ΔLL vs Mercado` en `make benchmark`.
+* **Criterio de terminado:** las corridas de evaluación reportan `metricas_mercado_potencia`, `metricas_mercado_proporcional` y `ΔLL vs Mercado` con datos reales.
+
+---
+
+### Fase 5 — Métricas individuales por jugador (`δ_XI`) y xG/xGA *(Prioridad media)*
+
+**Objetivo:** activar el término cuantitativo $\delta_{\text{XI}}$ en producción (actualmente soportado en código, pendiente de alimentación real de planteles) y evaluar si incorporar xG/xGA mejora el baseline.
+
+* **Prerrequisitos:** evaluar cobertura y costo/límites de fuentes para Primera División de Chile (API-Football, FBref, FotMob/Sofascore o carga curada por temporada).
+* **Tareas:**
+  * [ ] Implementar `fetch_player_stats` (conector que cumpla `StatsConnector`) con normalización robusta de nombres de jugadores y manejo de traspasos/ascensos.
+  * [ ] Construir el pipeline de generación de `PerfilJugadorXI` por club: identificación del XI habitual (por minutos/titularidades móviles), contribución ofensiva y defensiva regularizada por 90 min, y perfil del reemplazo esperado por posición.
+  * [ ] Conectar los perfiles generados al orquestador `generar_y_congelar_snapshot` (Fase 2) para que $\delta_{\text{XI}}$ opere tanto en `T-24h` (fraccionario) como en `T-45m` (binario con planilla confirmada).
+  * [ ] Evaluar en *walk-forward* si reemplazar o combinar goles con xG/xGA en `DixonColesModel` reduce el Log-Loss fuera de muestra.
+* **Criterio de terminado:** los snapshots congelados registran valores reales y auditables de `delta_xi_h_of`, `delta_xi_h_def`, `delta_xi_a_of`, `delta_xi_a_def` ante bajas confirmadas de titulares.
+
+---
+
+### Fase 6 — Observabilidad del *shadow mode* y Calibración empírica L2 *(Mediano plazo)*
+
+**Objetivo:** asegurar la salud continua de los crons mientras se acumula muestra y, al superar el umbral estadístico, calibrar empíricamente el modelo multimodal.
+
+* **Tareas de observabilidad (continuas):**
+  * [ ] Agregar chequeo de salud de feeds RSS en `.github/workflows/capture-rss.yml` (detectar si alguna de las 6 fuentes devuelve `0` ítems o error HTTP durante varias ejecuciones seguidas).
+  * [ ] Auditar periódicamente `src/ingesta/catalogo.py` al inicio de cada temporada (ascensos/descensos, cambios de estadio o césped sintético/natural).
+  * [ ] Controlar el tamaño de la rama `data-shadow` (rotación o compresión anual si supera decenas de MB).
+* **Tareas de calibración (al acumular $\ge 100$–$150$ partidos reales en *shadow mode*):**
+  * [ ] Emparejar snapshots congelados (`T-24h` y `T-45m`) con resultados oficiales y cuotas de cierre en `RegistroEvaluacionMultimodal`.
+  * [ ] Ejecutar `calibrar_walk_forward_multimodal` (`src/evaluacion/calibracion.py`) para optimizar $(\alpha_{\text{XI}}, \tau)$ con regularización L2 hacia cero.
+  * [ ] Ejecutar `ejecutar_ablacion_multimodal` comparando `Baseline` vs `T-24h` vs `T-45m` vs mercado *devig* y documentar conclusiones (decidir si $\delta_{\text{XI}}$ y $S_{\text{news}}$ aportan mejora real fuera de muestra).
+* **Criterio de terminado:** reporte empírico de ablación multimodal publicado con $\ge 100$ partidos fuera de muestra sin *leakage* y decisión fundada sobre los hiperparámetros de producción.
+
+---
+
+## ⚡ Guía rápida para retomar en la próxima sesión
+
+```bash
+# 1. Traer últimos artículos capturados por el cron
+make pull-shadow-rss
+
+# 2. Verificar salud del repo y tests
+make check
+
+# 3. Revisar candidatos relevantes del radar local
+make radar-dry-run
+```
+
+> **Siguiente paso recomendado:** comenzar por **Fase 1** (filtro de antigüedad + cursor incremental en `src/noticias/extractor.py` + configuración del proveedor LLM).

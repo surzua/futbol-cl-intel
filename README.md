@@ -1,23 +1,24 @@
 # ⚽ futbol-cl-intel
 
 [![CI](https://github.com/surzua/futbol-cl-intel/actions/workflows/ci.yml/badge.svg)](https://github.com/surzua/futbol-cl-intel/actions/workflows/ci.yml)
+[![Capture RSS](https://github.com/surzua/futbol-cl-intel/actions/workflows/capture-rss.yml/badge.svg)](https://github.com/surzua/futbol-cl-intel/actions/workflows/capture-rss.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://docs.astral.sh/uv)
 [![Pydantic v2](https://img.shields.io/badge/Pydantic-v2-E92063?logo=pydantic&logoColor=white)](https://docs.pydantic.dev/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://docs.astral.sh/ruff/)
 
 Pipeline multimodal *end-to-end* de **inteligencia deportiva** y **predicción probabilística** para la **Primera División de Chile**.
 
-> 📖 La arquitectura, supuestos del dominio y restricciones matemáticas completas están documentadas en [`docs/IDEA_PROYECTO.md`](docs/IDEA_PROYECTO.md).
+> 📖 La arquitectura, restricciones del dominio chileno y formulación matemática completa están documentadas en [`docs/IDEA_PROYECTO.md`](docs/IDEA_PROYECTO.md). El plan operativo de próximas sesiones está en [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ---
 
 ## 🎯 Principios de diseño
 
-El proyecto separa explícitamente dos productos para evitar *overfitting* y *data leakage* en un torneo de muestra pequeña (~240 partidos por temporada):
+El proyecto separa explícitamente dos productos para evitar *overfitting* y *data leakage* en un torneo de muestra pequeña (16 equipos, ~240 partidos por temporada):
 
-1. **Radar de inteligencia deportiva:** monitoreo estructurado pre-partido (bajas físicas, suspensiones, rotaciones por copa, cambios de DT y conflictos institucionales) validado con filtro anti-humo ($\ge 2$ fuentes independientes o fuente oficial).
-2. **Motor probabilístico conservador:** modelo base estadístico (Dixon-Coles con factores locales chilenos) ajustado mediante una **fórmula log-lineal acotada**, sin entrenar ML directamente sobre texto ni análisis de sentimiento genérico.
+1. **Radar de inteligencia deportiva:** monitoreo estructurado pre-partido (bajas físicas, dudas, suspensiones, rotaciones por copa, cambios de DT y conflictos institucionales) con filtro anti-humo ($c_e = 1$ solo con $\ge 2$ fuentes independientes o fuente oficial).
+2. **Motor probabilístico conservador:** modelo base estadístico (**Dixon-Coles MLE** con decaimiento temporal y factores locales chilenos de altitud y césped sintético) ajustado mediante una **fórmula log-lineal acotada**, sin entrenar ML directamente sobre texto ni usar análisis de sentimiento genérico.
 
 ---
 
@@ -25,20 +26,56 @@ El proyecto separa explícitamente dos productos para evitar *overfitting* y *da
 
 ```mermaid
 flowchart LR
-    A["1. Ingesta<br/>src/ingesta/"] --> B["2. Radar Noticias<br/>src/noticias/"]
-    A --> C["3. Feature Store Temporal<br/>src/features/<br/>(Cutoffs T-24h / T-45m)"]
+    CRON["cron-job.org<br/>(workflow_dispatch)"] --> GHA["GitHub Actions<br/>capture-rss.yml"]
+    GHA -- "append-only" --> SHADOW["Rama data-shadow<br/>rss/noticias_raw.jsonl"]
+    SHADOW --> B["2. Radar Noticias<br/>src/noticias/<br/>(Pre-filtro + LLM + Dedup)"]
+    A["1. Ingesta Stats<br/>src/ingesta/<br/>(ESPN chi.1 + Catálogo)"] --> C["3. Feature Store Temporal<br/>src/features/<br/>(δ_XI + Cutoffs T-24h / T-45m)"]
     B -- "NewsEvent (c_e ∈ {0,1})" --> C
     C -- "MatchSnapshot inmutable" --> D["4. Modelo Híbrido<br/>src/modelo/<br/>(Dixon-Coles + tanh)"]
-    D -- "Matriz Poisson & 1X2" --> E["5. Evaluación<br/>src/evaluacion/<br/>(Log-Loss, Brier, Walk-forward)"]
+    D -- "Matriz Poisson & 1X2" --> E["5. Evaluación y Calibración<br/>src/evaluacion/<br/>(Log-Loss, Brier, L2, Ablación)"]
 ```
 
-### Ajuste log-lineal acotado (Sección 4)
+### Formulación del ajuste log-lineal acotado
 
-Las tasas base de goles esperados ($\lambda_H^{\text{base}}, \lambda_A^{\text{base}}$) se ajustan en escala logarítmica con techo estricto $\pm\tau$ para la señal de noticias:
+Las tasas base de goles esperados ($\lambda_H^{\text{base}}, \lambda_A^{\text{base}}$) provenientes de Dixon-Coles se ajustan en escala logarítmica con un techo estricto $\pm\tau$ para la señal de noticias:
 
 $$\ln(\lambda_H^{\text{adj}}) = \ln(\lambda_H^{\text{base}}) + \alpha_{\text{XI}} \cdot \left(\delta_{\text{XI}, H}^{\text{of}} - \delta_{\text{XI}, A}^{\text{def}}\right) + \tau \cdot \tanh\!\left(\frac{S_{\text{news}, H}}{\kappa}\right)$$
 
 $$S_{\text{news}, H} = \sum_{e:\, t_e \le t_{\text{cutoff}}} w_{\text{cat}(e)} \cdot c_e \cdot \exp(-\gamma \cdot \Delta t_e)$$
+
+* **Sin doble conteo:** las bajas/dudas/suspensiones ya absorbidas por $\delta_{\text{XI}}$ se excluyen automáticamente de $S_{\text{news}}$.
+* **Dos horizontes discretos:** `T-24h` (previa con incertidumbre $p_i \in [0, 1]$) y `T-45m` (planilla oficial confirmada con $p_i \in \{0, 1\}$).
+* **Calibración conservadora:** solo 2 hiperparámetros escalares $(\alpha_{\text{XI}}, \tau)$ optimizados fuera de muestra con penalización L2 hacia cero una vez acumulados $\ge 100$ partidos en *shadow mode*.
+
+---
+
+## 📡 Captura en *Shadow Mode* (RSS Automatizado)
+
+Para eliminar el *data leakage* por artículos editados post-partido, la ingesta de noticias corre en modo *append-only* desde el día 1:
+
+* **Disparador:** `cron-job.org` invoca el workflow [`.github/workflows/capture-rss.yml`](.github/workflows/capture-rss.yml) vía `workflow_dispatch`.
+* **Almacenamiento desacoplado:** los artículos nuevos se congelan con `published_at_utc` y `fetched_at_utc` en la rama huérfana `data-shadow` (`rss/noticias_raw.jsonl`), manteniendo limpio el historial de `main`.
+* **6 fuentes deportivas chilenas activas:** AlAireLibre, AS Chile Fútbol, La Tercera El Deportivo, RedGol, En Cancha y Emol Deportes.
+* **Sincronización local:**
+
+```bash
+make pull-shadow-rss   # Descarga rss/noticias_raw.jsonl desde origin/data-shadow
+make radar-dry-run     # Evalúa el pre-filtro local (~85%+ ahorro de llamadas LLM)
+```
+
+---
+
+## 📊 Benchmark Baseline (Walk-Forward)
+
+Validación cronológica estrictamente fuera de muestra (`make benchmark`) sobre **1.200 partidos** de Primera División de Chile descargados desde ESPN (`chi.1`, temporadas 2022–2026; evaluación en 960 partidos de 2023–2026 con ventana expansiva y reentrenamiento semanal):
+
+| Modelo | Partidos ($N$) | Log-Loss | Brier Score | RPS | Accuracy | $\Delta$ LL vs Uniforme |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dixon_coles_base` | 960 | **1.0489** | 0.6283 | 0.2277 | 46.9% | **-0.0497** |
+| `dixon_coles_factores_cl` | 960 | 1.0490 | **0.6279** | **0.2276** | 46.7% | **-0.0497** |
+| `uniforme_1x2` | 960 | 1.0986 | 0.6667 | 0.2408 | 46.3% | +0.0000 |
+
+> *Nota:* la columna de mercado (*devig*) quedará activa al integrar cuotas de cierre 1X2 (CSV enriquecido o conector de cuotas).
 
 ---
 
@@ -46,24 +83,43 @@ $$S_{\text{news}, H} = \sum_{e:\, t_e \le t_{\text{cutoff}}} w_{\text{cat}(e)} \
 
 ```text
 futbol-cl-intel/
-├── .github/workflows/ci.yml    # CI: lint, formato y tests con uv
+├── .github/workflows/
+│   ├── ci.yml                  # CI: ruff lint/format + pytest con uv
+│   └── capture-rss.yml         # Captura RSS append-only hacia rama data-shadow
 ├── docs/
-│   └── IDEA_PROYECTO.md        # Fuente de verdad de arquitectura y matemática
+│   ├── IDEA_PROYECTO.md        # Fuente de verdad de arquitectura y matemática
+│   └── ROADMAP.md              # Plan operativo por fases y sesiones de trabajo
 ├── data/                       # Datos locales (ignorados en Git)
-│   ├── raw/                    # Datos crudos de ingesta
-│   ├── interim/                # Eventos normalizados y deduplicados
-│   └── processed/              # Snapshots inmutables (T-24h / T-45m)
+│   ├── raw/
+│   │   ├── espn/               # Caché histórico ESPN chi.1 (2022–2026)
+│   │   └── rss/                # Copia local de noticias_raw.jsonl (data-shadow)
+│   ├── interim/                # Eventos NewsEvent extraídos y deduplicados
+│   └── processed/              # MatchSnapshot inmutables (T-24h / T-45m)
 ├── src/
-│   ├── ingesta/                # Conectores de stats y feeds RSS
-│   ├── noticias/               # Contratos NewsEvent, deduplicación y extractor LLM
-│   ├── features/               # MatchSnapshot, feature store temporal y cálculo δ_XI
-│   ├── modelo/                 # Baseline Dixon-Coles y ajuste log-lineal + Poisson
-│   └── evaluacion/             # Log-Loss, Brier Score, walk-forward y ablación
-├── tests/
-│   └── test_ajuste.py          # Pruebas unitarias de techo ±τ, 1X2 = 1.0 y contratos
-├── Makefile                    # Comandos frecuentes de desarrollo
+│   ├── ingesta/
+│   │   ├── catalogo.py         # 26 clubes chilenos, alias, altitud y superficie
+│   │   ├── stats.py            # Conector ESPN chi.1 + utilidades CSV
+│   │   └── rss.py              # Colector RSS multi-fuente + JSONL append-only
+│   ├── noticias/
+│   │   ├── schemas.py          # Contratos Pydantic NewsEvent y taxonomía discreta
+│   │   ├── deduplicador.py     # Similitud semántica y fusión de fuentes (c_e = 1)
+│   │   └── extractor.py        # Pre-filtro determinista + extractor LLM estructurado
+│   ├── features/
+│   │   ├── schemas.py          # Contrato MatchSnapshot y horizontes T-24h / T-45m
+│   │   ├── delta_xi.py         # Cálculo de δ_XI (probabilístico y planilla oficial)
+│   │   ├── store.py            # TemporalFeatureStore inmutable anti-leakage
+│   │   └── shadow_mode.py      # Orquestador end-to-end de snapshots pre-partido
+│   ├── modelo/
+│   │   ├── dixon_coles.py      # Modelo baseline Dixon-Coles MLE + factores CL
+│   │   └── ajuste.py           # Ajuste log-lineal tanh + matriz Poisson bivariada
+│   └── evaluacion/
+│       ├── metricas.py         # Log-Loss, Brier, RPS y devig 1X2 (potencia/prop.)
+│       ├── validacion.py       # Validación walk-forward cronológica y ablación base
+│       └── calibracion.py      # Calibración regularizada L2 (α_XI, τ) y ablación multimodal
+├── tests/                      # 13 módulos de pruebas unitarias e integración
+├── Makefile                    # Atajos de desarrollo, benchmark y captura RSS
 ├── pyproject.toml              # Dependencias y configuración (uv, pytest, ruff)
-└── .env.example                # Plantilla de variables de entorno
+└── .env.example                # Plantilla de credenciales locales
 ```
 
 ---
@@ -76,28 +132,36 @@ Requisitos: **Python 3.11+** y **[`uv`](https://docs.astral.sh/uv/)**.
 # 1. Instalar dependencias y crear entorno virtual (.venv)
 uv sync
 
-# 2. Ejecutar suite de tests
-uv run pytest -v
-
-# 3. Verificar lint y formato
-uv run ruff check src tests
-uv run ruff format --check src tests
+# 2. Verificar calidad de código y suite completa de tests
+make check
 ```
 
-También puedes usar el `Makefile` incluido:
+### Comandos disponibles (`Makefile`)
+
+| Comando | Descripción |
+| --- | --- |
+| `make sync` | Sincroniza dependencias con `uv sync` |
+| `make test` | Ejecuta la suite completa de tests (`pytest -v`) |
+| `make lint` | Verifica lint y formato con `ruff` |
+| `make format` | Formatea código y aplica correcciones automáticas de `ruff` |
+| `make check` | Ejecuta `lint` + `test` |
+| `make benchmark` | Corre validación *walk-forward* y ablación baseline (2022–2026) |
+| `make capture-rss` | Captura local *append-only* de los 6 feeds RSS chilenos |
+| `make pull-shadow-rss` | Sincroniza `data/raw/rss/noticias_raw.jsonl` desde `origin/data-shadow` |
+| `make radar-dry-run` | Ejecuta el pre-filtro local de relevancia sin consumir tokens LLM |
+| `make clean` | Limpia cachés temporales de `pytest` y `ruff` |
+
+### Configuración de entorno (opcional para extracción LLM)
+
+Copia `.env.example` a `.env` para habilitar la extracción estructurada con LLM (soporta proveedores compatibles con OpenAI y Gemini):
 
 ```bash
-make sync         # uv sync
-make test         # uv run pytest -v
-make lint         # ruff check + ruff format --check
-make format       # ruff format + ruff check --fix
-make check        # lint + test
-make benchmark      # walk-forward y ablación baseline en Primera División CL
-make capture-rss    # captura append-only de feeds RSS deportivos chilenos
-make radar-dry-run  # pre-filtro local de relevancia sobre noticias crudas sin gastar LLM
+cp .env.example .env
+# Completar LLM_PROVIDER, LLM_API_KEY y LLM_MODEL
+uv run python -m noticias.extractor
 ```
 
-### Ejemplo mínimo de uso
+### Ejemplo mínimo de uso en Python
 
 ```python
 from datetime import UTC, datetime
@@ -129,9 +193,25 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 
 ## 🗺️ Hoja de ruta
 
+### Ingeniería del pipeline (Core)
+
 | Vía | Alcance | Estado |
 | --- | --- | --- |
-| **Base** | Estructura modular (`uv`), contratos Pydantic (`NewsEvent`, `MatchSnapshot`), ajuste `tanh` + matriz Poisson y tests | ✅ Completado |
-| **Vía A** | Catálogo canónico, conector histórico ESPN (`chi.1`) + CSV, métricas 1X2 + *devig*, Dixon-Coles MLE y validación *walk-forward* con ablación (`make benchmark`) | ✅ Completado |
-| **Vía B** | Capturador RSS append-only (`make capture-rss`), pre-filtro + extractor LLM estructurado, deduplicación con fusión de fuentes (`c_e = 1`) y `TemporalFeatureStore` inmutable | ✅ Completado |
-| **Vía C** | Cálculo de $\delta_{\text{XI}}$ (`T-24h` / `T-45m`), orquestador *shadow mode* sin doble conteo, calibración regularizada L2 de $(\alpha_{\text{XI}}, \tau)$ y ablación multimodal (`Baseline` vs `T-24h` vs `T-45m` vs mercado *devig*) | ✅ Completado |
+| **Base** | Estructura modular (`uv`), contratos Pydantic (`NewsEvent`, `MatchSnapshot`), ajuste `tanh` + matriz Poisson, CI y tests | ✅ Completado |
+| **Vía A** | Catálogo canónico (26 clubes), conector histórico ESPN (`chi.1`) + CSV, métricas 1X2 + *devig*, Dixon-Coles MLE y *walk-forward* (`make benchmark`) | ✅ Completado |
+| **Vía B** | Capturador RSS *append-only* (6 medios), pre-filtro local + extractor LLM estructurado, deduplicador con fusión de fuentes (`c_e = 1`) y `TemporalFeatureStore` | ✅ Completado |
+| **Vía C** | Cálculo de $\delta_{\text{XI}}$ (`T-24h` / `T-45m`), orquestador *shadow mode* sin doble conteo, calibración L2 de $(\alpha_{\text{XI}}, \tau)$ y ablación multimodal | ✅ Completado |
+
+### Operación en vivo y próximos hitos
+
+> 📋 Checklist detallado por sesión de trabajo disponible en [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+| Hito | Descripción | Estado |
+| --- | --- | --- |
+| **Captura RSS automatizada** | Cron vía `cron-job.org` → GitHub Actions (`capture-rss.yml`) → rama huérfana `data-shadow` | ✅ En operación |
+| **Extracción LLM incremental** | Workflow incremental sobre noticias nuevas con cursor de procesados hacia `NewsEvent` deduplicados | ⏳ Pendiente |
+| **Orquestación de fixtures y cortes** | Runner de calendario (`chi.1`) para congelar automáticamente snapshots `T-24h` y `T-45m` (con planillas oficiales) | ⏳ Pendiente |
+| **Datos de jugadores (`δ_XI`) y xG** | Conector de métricas individuales por 90 min (`PerfilJugadorXI`) y xG/xGA por partido | ⏳ Pendiente |
+| **Cuotas de cierre 1X2** | Registro automatizado de cuotas de cierre para benchmark contra probabilidades *devig* reales | ⏳ Pendiente |
+| **Radar de inteligencia (Producto 1)** | Boletín/dashboard pre-fecha con alertas confirmadas (`c_e = 1`), bajas y comparativa base vs. ajustada | ⏳ Pendiente |
+| **Calibración empírica L2** | Acumular $\ge 100$ partidos en *shadow mode* y ejecutar ablación multimodal real (`Baseline` vs `T-24h` vs `T-45m` vs mercado) | ⏳ Pendiente |
