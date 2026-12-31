@@ -70,17 +70,17 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 
 ---
 
-### Fase 4 — Conector de cuotas de cierre 1X2 (Benchmark duro del mercado) *(Prioridad media)*
+### Fase 4 — Conector de cuotas de cierre 1X2 (Benchmark duro del mercado) *(✅ Completada)*
 
 **Objetivo:** habilitar la comparación real contra probabilidades implícitas del mercado sin margen (*vig removed*) en `make benchmark` y en la ablación multimodal.
 
-* **Prerrequisitos:** elegir fuente de cuotas (p. ej. The Odds API free tier, API-Football odds o registro automatizado en el corte `T-45m`).
+* **Prerrequisitos:** elegir fuente de cuotas (The Odds API free tier + fallback gratuito sin API key a ESPN Core `soccer/chi.1`).
 * **Tareas:**
-  * [ ] Implementar conector de cuotas 1X2 pre-partido en `src/ingesta/odds.py` (normalizado a `match_id` / clubes canónicos y timestamp UTC).
-  * [ ] Congelar cuotas en los cortes `T-24h` y `T-45m` (cierre) junto a los snapshots en `data-shadow`.
-  * [ ] Conectar las cuotas capturadas al flujo de `RegistroEvaluacionMultimodal` en `src/evaluacion/calibracion.py`.
-  * [ ] Enriquecer (si hay fuente histórica gratuita/CSV) el dataset histórico 2022–2026 para activar `ΔLL vs Mercado` en `make benchmark`.
-* **Criterio de terminado:** las corridas de evaluación reportan `metricas_mercado_potencia`, `metricas_mercado_proporcional` y `ΔLL vs Mercado` con datos reales.
+  * [x] Implementar conector de cuotas 1X2 pre-partido en `src/ingesta/odds.py` (`TheOddsAPIConnector` para `soccer_chile_campeonato`, `ESPNOddsConnector` sin API key sobre ESPN Core y `FallbackOddsConnector`, normalizados a `match_id` / clubes canónicos y timestamp UTC).
+  * [x] Congelar cuotas en los cortes `T-24h` y `T-45m` (cierre) junto a los snapshots en `data-shadow` (`processed/cuotas_shadow.jsonl` + metadatos en `processed/predicciones_shadow.jsonl`, cableados en `features.runner` y `.github/workflows/freeze-snapshots.yml`).
+  * [x] Conectar las cuotas capturadas al flujo de `RegistroEvaluacionMultimodal` en `src/evaluacion/calibracion.py` (`construir_registros_evaluacion_multimodal`, reporte con `mercado_devig_potencia`/`mercado_devig_proporcional` y CLI `make eval-multimodal`).
+  * [x] Enriquecer el dataset histórico 2022–2026 con cuotas de cierre reales desde ESPN Core (`make backfill-odds`: **1.182 / 1.200 partidos**, 98.5% cobertura) y activar `ΔLL vs Mercado` (`+0.0384` vs `mercado_devig_potencia` `1.0127`) en `make benchmark`.
+* **Criterio de terminado:** las corridas de evaluación reportan `metricas_mercado_potencia` (`1.0127`), `metricas_mercado_proporcional` (`1.0146`) y `ΔLL vs Mercado` (`+0.0384`) con datos reales sobre 942 partidos fuera de muestra (2023–2026).
 
 ---
 
@@ -123,8 +123,12 @@ make pull-shadow-all
 # 2. Verificar salud del repo y tests
 make check
 
-# 3. Generar el boletín pre-fecha en local (Markdown + HTML)
+# 3. Enriquecer cuotas históricas 2022-2026 (si falta caché local) y correr benchmark vs mercado
+make backfill-odds
+make benchmark
+
+# 4. Generar el boletín pre-fecha en local (Markdown + HTML)
 make radar-report
 ```
 
-> **Siguiente paso recomendado:** subir Fase 3 a `main`, probar `.github/workflows/radar-report.yml` en GitHub Actions y avanzar a **Fase 4** (conector de cuotas de cierre 1X2 para benchmark real contra el mercado *devig*).
+> **Siguiente paso recomendado:** opcionalmente configurar `THE_ODDS_API_KEY` en GitHub Secrets (si no se define, el workflow cae automáticamente a ESPN Core sin key), subir Fase 4 a `main` y avanzar a **Fase 5** (métricas individuales por jugador `δ_XI` y xG/xGA).

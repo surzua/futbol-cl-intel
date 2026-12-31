@@ -16,6 +16,7 @@ from features.runner import (
 )
 from features.schemas import HorizonteSnapshot
 from features.store import TemporalFeatureStore
+from ingesta.odds import CuotaPartido1X2, cargar_cuotas_jsonl
 from ingesta.stats import AlineacionPartido, PartidoProgramado, RegistroPartido
 from noticias.schemas import CategoriaEvento, NewsEvent
 
@@ -425,3 +426,109 @@ class TestRunnerShadowModeIntegracion:
         assert rep.resultados[0].estado == EstadoAccionSnapshot.DRY_RUN
         assert not store.exists(fx.match_id, HorizonteSnapshot.T_45M)
         assert not preds_path.exists()
+
+    def test_congela_cuotas_1x2_en_t24h_y_t45m_sin_bloquear_por_error(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        kickoff = datetime(2026, 5, 10, 20, 0, tzinfo=UTC)
+        historico = _partidos_historicos_sinteticos(kickoff - timedelta(days=2))
+        fx = PartidoProgramado(
+            match_id="ESPN-CHI1-2026-5501",
+            event_id="5501",
+            season=2026,
+            kickoff_ts=kickoff,
+            home_team="Colo-Colo",
+            away_team="Universidad de Chile",
+        )
+        connector = FakeShadowConnector(
+            historico=historico,
+            fixtures=[fx],
+            alineaciones={"5501": _alineacion_confirmada("5501", fx.home_team, fx.away_team)},
+        )
+
+        class _FakeOddsConnector:
+            def __init__(self, cuotas: tuple[float, float, float]) -> None:
+                self.cuotas = cuotas
+                self.llamadas = 0
+
+            def fetch_odds_for_fixtures(
+                self,
+                fixtures: Sequence[PartidoProgramado],
+                *,
+                ahora_utc: datetime | None = None,
+            ) -> dict[str, CuotaPartido1X2]:
+                self.llamadas += 1
+                ref = (ahora_utc or datetime.now(UTC)).astimezone(UTC)
+                return {
+                    f.match_id: CuotaPartido1X2(
+                        match_id=f.match_id,
+                        event_id=f.event_id,
+                        home_team=f.home_team,
+                        away_team=f.away_team,
+                        kickoff_ts=f.kickoff_ts,
+                        captured_at_utc=ref,
+                        fuente="the_odds_api",
+                        cuotas_consenso_1x2=self.cuotas,
+                        n_bookmakers=4,
+                    )
+                    for f in fixtures
+                }
+
+        store = TemporalFeatureStore(tmp_path / "snapshots")
+        preds_path = tmp_path / "predicciones_shadow.jsonl"
+        odds_path = tmp_path / "cuotas_shadow.jsonl"
+
+        odds_24 = _FakeOddsConnector((2.05, 3.30, 3.70))
+        rep_24 = ejecutar_ciclo_shadow(
+            connector=connector,
+            store=store,
+            ahora_utc=kickoff - timedelta(hours=20),
+            predictions_path=preds_path,
+            odds_connector=odds_24,
+            odds_path=odds_path,
+            temporadas_entrenamiento=[2026],
+        )
+        assert rep_24.congelados == 1
+        assert rep_24.cuotas_capturadas == 1
+        assert odds_24.llamadas == 1
+
+        # Re-ejecutar en misma ventana no vuelve a llamar al conector de cuotas (cuota cuidada)
+        rep_24_dup = ejecutar_ciclo_shadow(
+            connector=connector,
+            store=store,
+            ahora_utc=kickoff - timedelta(hours=19),
+            predictions_path=preds_path,
+            odds_connector=odds_24,
+            odds_path=odds_path,
+            temporadas_entrenamiento=[2026],
+        )
+        assert rep_24_dup.omitidos_existentes == 1
+        assert odds_24.llamadas == 1
+
+        # T-45m congela cuotas de cierre actualizadas
+        odds_45 = _FakeOddsConnector((1.95, 3.40, 3.95))
+        rep_45 = ejecutar_ciclo_shadow(
+            connector=connector,
+            store=store,
+            ahora_utc=kickoff - timedelta(minutes=45),
+            predictions_path=preds_path,
+            odds_connector=odds_45,
+            odds_path=odds_path,
+            temporadas_entrenamiento=[2026],
+        )
+        assert rep_45.congelados == 1
+        assert rep_45.cuotas_capturadas == 1
+
+        cuotas_guardadas = cargar_cuotas_jsonl(odds_path)
+        assert len(cuotas_guardadas) == 2
+        assert cuotas_guardadas[0].horizonte == HorizonteSnapshot.T_24H
+        assert cuotas_guardadas[0].cuotas_consenso_1x2 == (2.05, 3.3, 3.7)
+        assert cuotas_guardadas[1].horizonte == HorizonteSnapshot.T_45M
+        assert cuotas_guardadas[1].cuotas_consenso_1x2 == (1.95, 3.4, 3.95)
+
+        preds = cargar_predicciones_shadow(preds_path)
+        assert preds[1].cuotas_1x2 == (1.95, 3.4, 3.95)
+        assert preds[1].fuente_cuotas == "the_odds_api"
+        assert preds[1].n_bookmakers_cuotas == 4
+        assert "Cuotas 1X2 capturadas    : 1" in formatear_reporte_runner(rep_45)

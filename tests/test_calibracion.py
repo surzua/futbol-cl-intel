@@ -2,6 +2,7 @@
 
 import math
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -10,10 +11,14 @@ from evaluacion.calibracion import (
     RegistroEvaluacionMultimodal,
     calibrar_hiperparametros_ajuste,
     calibrar_walk_forward_ajuste,
+    construir_registros_evaluacion_multimodal,
     ejecutar_ablacion_multimodal,
     formatear_reporte_ablacion_multimodal,
 )
 from features.schemas import HorizonteSnapshot, MatchSnapshot
+from features.store import TemporalFeatureStore
+from ingesta.odds import CuotaPartido1X2
+from ingesta.stats import RegistroPartido
 from modelo.ajuste import ajustar_tasas, calcular_matriz_poisson
 
 
@@ -205,8 +210,96 @@ class TestAblacionMultimodal:
         assert math.isfinite(ablacion.delta_ll_t45m_vs_mercado)
 
         tabla = formatear_reporte_ablacion_multimodal(ablacion)
-        for etiqueta in ("baseline", "T-24h", "T-45m", "mercado_devig_potencia", "uniforme_1x2"):
+        for etiqueta in (
+            "baseline",
+            "T-24h",
+            "T-45m",
+            "mercado_devig_potencia",
+            "mercado_devig_proporcional",
+            "uniforme_1x2",
+            "ΔLL (T-45m vs Mercado devig potencia)",
+        ):
             assert etiqueta in tabla
+
+    def test_construir_registros_empareja_snapshots_y_cuota_de_cierre_t45m(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        kickoff = datetime(2026, 9, 20, 20, 0, tzinfo=UTC)
+        store = TemporalFeatureStore(tmp_path / "snapshots")
+        snap_24 = MatchSnapshot(
+            match_id="ESPN-CHI1-2026-8801",
+            horizonte=HorizonteSnapshot.T_24H,
+            cutoff_ts=kickoff - timedelta(hours=22),
+            kickoff_ts=kickoff,
+            lambda_h_base=1.55,
+            lambda_a_base=1.10,
+            s_news_h=-0.30,
+        )
+        snap_45 = MatchSnapshot(
+            match_id="ESPN-CHI1-2026-8801",
+            horizonte=HorizonteSnapshot.T_45M,
+            cutoff_ts=kickoff - timedelta(minutes=45),
+            kickoff_ts=kickoff,
+            lambda_h_base=1.55,
+            lambda_a_base=1.10,
+            s_news_h=-0.45,
+        )
+        store.save_snapshot(snap_24)
+        store.save_snapshot(snap_45)
+
+        partido = RegistroPartido(
+            match_id="ESPN-CHI1-2026-8801",
+            season=2026,
+            fecha_utc=kickoff,
+            home_team="Colo-Colo",
+            away_team="Cobresal",
+            home_goals=2,
+            away_goals=1,
+            cuotas_1x2=(1.90, 3.40, 4.00),
+        )
+        cuotas_shadow = [
+            CuotaPartido1X2(
+                match_id=partido.match_id,
+                event_id="8801",
+                home_team=partido.home_team,
+                away_team=partido.away_team,
+                kickoff_ts=kickoff,
+                captured_at_utc=kickoff - timedelta(hours=22),
+                horizonte=HorizonteSnapshot.T_24H,
+                fuente="the_odds_api",
+                cuotas_consenso_1x2=(1.85, 3.50, 4.30),
+                n_bookmakers=5,
+            ),
+            CuotaPartido1X2(
+                match_id=partido.match_id,
+                event_id="8801",
+                home_team=partido.home_team,
+                away_team=partido.away_team,
+                kickoff_ts=kickoff,
+                captured_at_utc=kickoff - timedelta(minutes=45),
+                horizonte=HorizonteSnapshot.T_45M,
+                fuente="the_odds_api",
+                cuotas_consenso_1x2=(1.78, 3.60, 4.60),
+                n_bookmakers=6,
+            ),
+        ]
+
+        registros = construir_registros_evaluacion_multimodal(
+            [partido],
+            store,
+            cuotas_shadow=cuotas_shadow,
+        )
+        assert len(registros) == 1
+        reg = registros[0]
+        assert reg.snapshot_t24h is not None
+        assert reg.snapshot_t45m is not None
+        assert reg.cuotas_1x2 == (1.78, 3.6, 4.6)
+
+        ablacion = ejecutar_ablacion_multimodal(registros)
+        assert ablacion.metricas_mercado_potencia is not None
+        assert ablacion.metricas_mercado_proporcional is not None
+        assert ablacion.delta_ll_t45m_vs_mercado is not None
 
     def test_rechaza_registro_con_horizonte_inconsistente(self) -> None:
         kickoff = datetime(2026, 4, 10, 20, 0, tzinfo=UTC)

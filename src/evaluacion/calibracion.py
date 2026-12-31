@@ -10,10 +10,13 @@ y ablación") de `docs/IDEA_PROYECTO.md`:
       `Baseline` vs `T-24h` vs `T-45m` vs cuotas de cierre sin margen (*vig removed*).
 """
 
+import argparse
 import math
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from pathlib import Path
 
 import numpy as np
 from scipy.optimize import minimize
@@ -26,7 +29,22 @@ from evaluacion.metricas import (
     resultado_desde_goles,
     resumen_evaluacion_1x2,
 )
+from features.runner import (
+    DEFAULT_CACHE_DIR,
+    DEFAULT_PREDICTIONS_PATH,
+    DEFAULT_SNAPSHOTS_DIR,
+    RegistroPrediccionShadow,
+    cargar_predicciones_shadow,
+)
 from features.schemas import HorizonteSnapshot, MatchSnapshot
+from features.store import TemporalFeatureStore
+from ingesta.odds import (
+    DEFAULT_ODDS_SHADOW_PATH,
+    CuotaPartido1X2,
+    cargar_cuotas_jsonl,
+    seleccionar_cuota_cierre,
+)
+from ingesta.stats import ESPNChileConnector, RegistroPartido
 from modelo.ajuste import (
     KAPPA_DEFAULT,
     TAU_DEFAULT,
@@ -78,6 +96,103 @@ class RegistroEvaluacionMultimodal:
         snap = self.snapshot_t45m or self.snapshot_t24h
         assert snap is not None
         return snap
+
+
+def construir_registros_evaluacion_multimodal(
+    partidos_finalizados: Sequence[RegistroPartido],
+    snapshots: Sequence[MatchSnapshot] | TemporalFeatureStore,
+    *,
+    cuotas_shadow: Sequence[CuotaPartido1X2] = (),
+    predicciones_shadow: Sequence[RegistroPrediccionShadow] = (),
+    strict_pre_kickoff: bool = True,
+) -> list[RegistroEvaluacionMultimodal]:
+    """Empareja partidos finalizados con snapshots congelados (`T-24h`/`T-45m`) y cuotas de cierre.
+
+    Prioridad de resolución de cuotas de cierre por `match_id` (respetando anti-*leakage*):
+        1. `cuotas_shadow` (`cuotas_shadow.jsonl`), priorizando `T-45m` / captura pre-kickoff.
+        2. `predicciones_shadow` (`predicciones_shadow.jsonl`), priorizando `T-45m` sobre `T-24h`.
+        3. `RegistroPartido.cuotas_1x2` (cuotas históricas adjuntas al partido).
+    """
+    lista_snaps: Sequence[MatchSnapshot] = (
+        snapshots.load_all() if isinstance(snapshots, TemporalFeatureStore) else snapshots
+    )
+
+    snaps_por_match: dict[str, dict[HorizonteSnapshot, MatchSnapshot]] = defaultdict(dict)
+    for snap in lista_snaps:
+        snaps_por_match[snap.match_id][snap.horizonte] = snap
+
+    cuotas_cierre = seleccionar_cuota_cierre(
+        cuotas_shadow,
+        strict_pre_kickoff=strict_pre_kickoff,
+    )
+
+    prioridad_pred = {HorizonteSnapshot.T_45M: 1, HorizonteSnapshot.T_24H: 0}
+    preds_por_match: dict[str, RegistroPrediccionShadow] = {}
+    preds_cuotas_por_match: dict[str, RegistroPrediccionShadow] = {}
+    for pred in predicciones_shadow:
+        if strict_pre_kickoff and pred.cutoff_ts >= pred.kickoff_ts:
+            continue
+        actual = preds_por_match.get(pred.match_id)
+        if actual is None or (prioridad_pred[pred.horizonte], pred.cutoff_ts) > (
+            prioridad_pred[actual.horizonte],
+            actual.cutoff_ts,
+        ):
+            preds_por_match[pred.match_id] = pred
+
+        if pred.cuotas_1x2 is not None:
+            actual_c = preds_cuotas_por_match.get(pred.match_id)
+            if actual_c is None or (prioridad_pred[pred.horizonte], pred.cutoff_ts) > (
+                prioridad_pred[actual_c.horizonte],
+                actual_c.cutoff_ts,
+            ):
+                preds_cuotas_por_match[pred.match_id] = pred
+
+    registros: list[RegistroEvaluacionMultimodal] = []
+    for partido in partidos_finalizados:
+        mapa = snaps_por_match.get(partido.match_id)
+        if not mapa:
+            continue
+
+        snap_24 = mapa.get(HorizonteSnapshot.T_24H)
+        snap_45 = mapa.get(HorizonteSnapshot.T_45M)
+        kickoff_utc = partido.fecha_utc.astimezone(UTC)
+
+        if strict_pre_kickoff:
+            if snap_24 is not None and snap_24.cutoff_ts >= kickoff_utc:
+                snap_24 = None
+            if snap_45 is not None and snap_45.cutoff_ts >= kickoff_utc:
+                snap_45 = None
+
+        if snap_24 is None and snap_45 is None:
+            continue
+
+        cuota_cierre = cuotas_cierre.get(partido.match_id)
+        pred_cuota = preds_cuotas_por_match.get(partido.match_id)
+        if cuota_cierre is not None:
+            cuotas_1x2: tuple[float, float, float] | None = cuota_cierre.cuotas_consenso_1x2
+        elif pred_cuota is not None and pred_cuota.cuotas_1x2 is not None:
+            cuotas_1x2 = pred_cuota.cuotas_1x2
+        else:
+            cuotas_1x2 = partido.cuotas_1x2
+
+        pred_ref = preds_por_match.get(partido.match_id)
+        rho = pred_ref.rho if pred_ref is not None else 0.0
+
+        registros.append(
+            RegistroEvaluacionMultimodal(
+                match_id=partido.match_id,
+                kickoff_ts=kickoff_utc,
+                home_goals=partido.home_goals,
+                away_goals=partido.away_goals,
+                rho=rho,
+                snapshot_t24h=snap_24,
+                snapshot_t45m=snap_45,
+                cuotas_1x2=cuotas_1x2,
+            )
+        )
+
+    registros.sort(key=lambda r: (r.kickoff_ts, r.match_id))
+    return registros
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,9 +677,99 @@ def formatear_reporte_ablacion_multimodal(ablacion: ResultadoAblacionMultimodal)
             f"{mk.brier_score:.4f} | {mk.rps:.4f} | {mk.accuracy:.3f} | "
             f"{mk.log_loss - b.log_loss:+.4f} |"
         )
+    if ablacion.metricas_mercado_proporcional is not None:
+        mkp = ablacion.metricas_mercado_proporcional
+        lineas.append(
+            f"| mercado_devig_proporcional | {mkp.n_partidos} | {mkp.log_loss:.4f} | "
+            f"{mkp.brier_score:.4f} | {mkp.rps:.4f} | {mkp.accuracy:.3f} | "
+            f"{mkp.log_loss - b.log_loss:+.4f} |"
+        )
     u = ablacion.metricas_uniforme
     lineas.append(
         f"| uniforme_1x2 | {u.n_partidos} | {u.log_loss:.4f} | {u.brier_score:.4f} | "
         f"{u.rps:.4f} | {u.accuracy:.3f} | {u.log_loss - b.log_loss:+.4f} |"
     )
+    if ablacion.delta_ll_t45m_vs_mercado is not None:
+        lineas.append("")
+        lineas.append(
+            f"ΔLL (T-45m vs Mercado devig potencia): {ablacion.delta_ll_t45m_vs_mercado:+.4f}"
+        )
     return "\n".join(lineas)
+
+
+def _construir_parser_cli() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m evaluacion.calibracion",
+        description="Ejecuta ablación multimodal sobre snapshots shadow-mode y cuotas de cierre.",
+    )
+    parser.add_argument(
+        "--snapshots-dir",
+        type=Path,
+        default=DEFAULT_SNAPSHOTS_DIR,
+        help=f"Directorio del TemporalFeatureStore (default: {DEFAULT_SNAPSHOTS_DIR}).",
+    )
+    parser.add_argument(
+        "--predictions-input",
+        type=Path,
+        default=DEFAULT_PREDICTIONS_PATH,
+        help=f"JSONL de predicciones shadow (default: {DEFAULT_PREDICTIONS_PATH}).",
+    )
+    parser.add_argument(
+        "--odds-input",
+        type=Path,
+        default=DEFAULT_ODDS_SHADOW_PATH,
+        help=f"JSONL de cuotas 1X2 congeladas (default: {DEFAULT_ODDS_SHADOW_PATH}).",
+    )
+    parser.add_argument(
+        "--seasons",
+        type=int,
+        nargs="+",
+        default=[2026, 2027],
+        help="Temporadas ESPN para cruzar resultados oficiales (default: 2026 2027).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_CACHE_DIR,
+        help=f"Directorio de caché de resultados ESPN (default: {DEFAULT_CACHE_DIR}).",
+    )
+    parser.add_argument("--alpha-xi", type=float, default=1.0, help="Peso escalar alpha_xi.")
+    parser.add_argument("--tau", type=float, default=TAU_DEFAULT, help="Techo tau de noticias.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Punto de entrada CLI para `python -m evaluacion.calibracion`."""
+    args = _construir_parser_cli().parse_args(argv)
+    store = TemporalFeatureStore(args.snapshots_dir)
+    espn = ESPNChileConnector(cache_dir=args.cache_dir, refrescar_cache_incompleto=True)
+    partidos = espn.fetch_multi_season_records(args.seasons, usar_cache=True)
+    cuotas = cargar_cuotas_jsonl(args.odds_input)
+    preds = cargar_predicciones_shadow(args.predictions_input)
+
+    registros = construir_registros_evaluacion_multimodal(
+        partidos,
+        store,
+        cuotas_shadow=cuotas,
+        predicciones_shadow=preds,
+    )
+    if not registros:
+        print(
+            "Sin partidos finalizados emparejados con snapshots shadow-mode todavía "
+            f"(snapshots={len(store.list_snapshots())}, cuotas={len(cuotas)})."
+        )
+        return 0
+
+    con_cuotas = sum(1 for r in registros if r.cuotas_1x2 is not None)
+    ablacion = ejecutar_ablacion_multimodal(
+        registros,
+        alpha_xi=args.alpha_xi,
+        tau=args.tau,
+    )
+    print(f"Registros evaluados: {len(registros)} | Con cuotas de cierre: {con_cuotas}")
+    print(formatear_reporte_ablacion_multimodal(ablacion))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

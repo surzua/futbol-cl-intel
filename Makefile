@@ -1,4 +1,4 @@
-.PHONY: sync test lint format check benchmark capture-rss pull-shadow-rss pull-shadow-all radar-dry-run extract-news freeze-snapshots freeze-snapshots-dry-run radar-report clean
+.PHONY: sync test lint format check benchmark backfill-odds fetch-odds eval-multimodal capture-rss pull-shadow-rss pull-shadow-all radar-dry-run extract-news freeze-snapshots freeze-snapshots-dry-run radar-report clean
 
 sync:
 	uv sync
@@ -19,6 +19,15 @@ check: lint test
 benchmark:
 	uv run python -m evaluacion.validacion --seasons 2022 2023 2024 2025 2026 --min-train 240 --retrain-days 7
 
+backfill-odds:
+	uv run python -m ingesta.odds --backfill-espn --seasons 2022 2023 2024 2025 2026
+
+fetch-odds:
+	uv run python -m ingesta.odds --fetch-upcoming
+
+eval-multimodal:
+	uv run python -m evaluacion.calibracion
+
 capture-rss:
 	uv run python -m ingesta.rss
 
@@ -32,6 +41,7 @@ pull-shadow-all: pull-shadow-rss
 	git show origin/data-shadow:interim/eventos_deduplicados.jsonl > data/interim/eventos_deduplicados.jsonl 2>/dev/null || rm -f data/interim/eventos_deduplicados.jsonl
 	git show origin/data-shadow:interim/extractor_state.json > data/interim/extractor_state.json 2>/dev/null || rm -f data/interim/extractor_state.json
 	git show origin/data-shadow:processed/predicciones_shadow.jsonl > data/processed/predicciones_shadow.jsonl 2>/dev/null || rm -f data/processed/predicciones_shadow.jsonl
+	git show origin/data-shadow:processed/cuotas_shadow.jsonl > data/processed/cuotas_shadow.jsonl 2>/dev/null || rm -f data/processed/cuotas_shadow.jsonl
 	git show origin/data-shadow:reports/radar_latest.md > data/reports/radar_latest.md 2>/dev/null || rm -f data/reports/radar_latest.md
 	git archive origin/data-shadow processed/snapshots 2>/dev/null | tar -x -C data 2>/dev/null || true
 

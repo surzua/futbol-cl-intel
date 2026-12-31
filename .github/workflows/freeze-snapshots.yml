@@ -86,6 +86,7 @@ jobs:
       - name: Ejecutar orquestador de snapshots T-24h / T-45m
         id: run_freeze
         env:
+          THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
           INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
           INPUT_ALWAYS_TRAIN: ${{ inputs.always_train || false }}
           INPUT_WAIT_LINEUP: ${{ inputs.wait_lineup_until_minutes || '35' }}
@@ -107,6 +108,7 @@ jobs:
           uv run python -m features.runner \
             --snapshots-dir shadow_data/processed/snapshots \
             --predictions-out shadow_data/processed/predicciones_shadow.jsonl \
+            --odds-out shadow_data/processed/cuotas_shadow.jsonl \
             --events-input shadow_data/interim/eventos_deduplicados.jsonl \
             --cache-dir data/raw/espn \
             --wait-lineup-until-minutes "$INPUT_WAIT_LINEUP" \

@@ -34,6 +34,13 @@ from features.delta_xi import PerfilJugadorXI
 from features.schemas import HorizonteSnapshot
 from features.shadow_mode import ResultadoShadowSnapshot, generar_y_congelar_snapshot
 from features.store import SnapshotYaExisteError, TemporalFeatureStore
+from ingesta.odds import (
+    DEFAULT_ODDS_SHADOW_PATH,
+    CuotaPartido1X2,
+    OddsConnector,
+    anexar_cuota_jsonl,
+    construir_conector_cuotas_default,
+)
 from ingesta.stats import (
     AlineacionPartido,
     ESPNChileConnector,
@@ -182,13 +189,16 @@ class RegistroPrediccionShadow(BaseModel):
     planilla_home: list[str] | None = None
     planilla_away: list[str] | None = None
     cuotas_1x2: tuple[float, float, float] | None = None
+    fuente_cuotas: str | None = None
+    n_bookmakers_cuotas: int = 0
+    cuotas_captured_at_utc: AwareDatetime | None = None
     n_partidos_entrenamiento: int = 0
     snapshot_relpath: str | None = None
 
-    @field_validator("cutoff_ts", "kickoff_ts")
+    @field_validator("cutoff_ts", "kickoff_ts", "cuotas_captured_at_utc")
     @classmethod
-    def _normalizar_utc(cls, value: datetime) -> datetime:
-        return value.astimezone(UTC)
+    def _normalizar_utc(cls, value: datetime | None) -> datetime | None:
+        return value.astimezone(UTC) if value is not None else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +212,7 @@ class ResultadoFixtureRunner:
     resultado_shadow: ResultadoShadowSnapshot | None = None
     prediccion: RegistroPrediccionShadow | None = None
     alineacion: AlineacionPartido | None = None
+    cuota: CuotaPartido1X2 | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +258,16 @@ class ReporteShadowRunner:
     def errores(self) -> int:
         """Cantidad de fixtures con error durante el congelamiento."""
         return sum(1 for r in self.resultados if r.estado == EstadoAccionSnapshot.ERROR)
+
+    @property
+    def cuotas_capturadas(self) -> int:
+        """Cantidad de snapshots congelados/simulados que incluyen cuotas 1X2."""
+        return sum(
+            1
+            for r in self.resultados
+            if r.estado in {EstadoAccionSnapshot.CONGELADO, EstadoAccionSnapshot.DRY_RUN}
+            and r.cuota is not None
+        )
 
 
 def cargar_eventos_jsonl(path: Path) -> list[NewsEvent]:
@@ -344,6 +365,7 @@ def _construir_registro_prediccion(
     fixture: PartidoProgramado,
     resultado: ResultadoShadowSnapshot,
     alineacion: AlineacionPartido | None,
+    cuota: CuotaPartido1X2 | None,
     n_partidos_entrenamiento: int,
     snapshots_dir: Path,
 ) -> RegistroPrediccionShadow:
@@ -359,6 +381,7 @@ def _construir_registro_prediccion(
     ev_a = resultado.eventos_blandos_a
     plan_h = list(alineacion.titulares_home) if alineacion and alineacion.home_confirmada else None
     plan_a = list(alineacion.titulares_away) if alineacion and alineacion.away_confirmada else None
+    cuotas_1x2 = cuota.cuotas_consenso_1x2 if cuota is not None else fixture.cuotas_1x2
 
     return RegistroPrediccionShadow(
         match_id=fixture.match_id,
@@ -393,7 +416,10 @@ def _construir_registro_prediccion(
         planilla_away_confirmada=bool(alineacion and alineacion.away_confirmada),
         planilla_home=plan_h,
         planilla_away=plan_a,
-        cuotas_1x2=fixture.cuotas_1x2,
+        cuotas_1x2=cuotas_1x2,
+        fuente_cuotas=cuota.fuente if cuota is not None else None,
+        n_bookmakers_cuotas=cuota.n_bookmakers if cuota is not None else 0,
+        cuotas_captured_at_utc=cuota.captured_at_utc if cuota is not None else None,
         n_partidos_entrenamiento=n_partidos_entrenamiento,
         snapshot_relpath=relpath,
     )
@@ -407,6 +433,8 @@ def ejecutar_ciclo_shadow(
     events_path: Path | None = None,
     eventos: Sequence[NewsEvent] | None = None,
     predictions_path: Path | None = None,
+    odds_connector: OddsConnector | None = None,
+    odds_path: Path | None = None,
     temporadas_entrenamiento: Sequence[int] | None = None,
     temporadas_fixtures: Sequence[int] | None = None,
     ventanas: VentanasShadow | None = None,
@@ -530,10 +558,46 @@ def ejecutar_ciclo_shadow(
 
     planteles = planteles_por_equipo or {}
 
+    cuotas_por_match: dict[str, CuotaPartido1X2] = {}
+    if pendientes and odds_connector is not None:
+        try:
+            cuotas_por_match = odds_connector.fetch_odds_for_fixtures(
+                [fx for fx, _, _ in pendientes],
+                ahora_utc=ref_utc,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Error consultando cuotas 1X2 pre-partido; continuando sin cuotas: %s",
+                exc,
+            )
+            cuotas_por_match = {}
+
     for fx, horizonte, alineacion in pendientes:
         assert modelo is not None
         plan_h = alineacion.planilla_home_o_none if alineacion is not None else None
         plan_a = alineacion.planilla_away_o_none if alineacion is not None else None
+        cuota_partido: CuotaPartido1X2 | None = cuotas_por_match.get(fx.match_id)
+        if cuota_partido is not None:
+            cuota_partido = cuota_partido.con_contexto_shadow(
+                match_id=fx.match_id,
+                event_id=fx.event_id,
+                horizonte=horizonte,
+                captured_at_utc=ref_utc,
+            )
+        elif fx.cuotas_1x2 is not None:
+            cuota_partido = CuotaPartido1X2(
+                match_id=fx.match_id,
+                event_id=fx.event_id,
+                home_team=fx.home_team,
+                away_team=fx.away_team,
+                kickoff_ts=fx.kickoff_ts,
+                captured_at_utc=ref_utc,
+                horizonte=horizonte,
+                fuente="espn_scoreboard",
+                cuotas_consenso_1x2=fx.cuotas_1x2,
+                n_bookmakers=1,
+            )
+
         try:
             res_shadow = generar_y_congelar_snapshot(
                 match_id=fx.match_id,
@@ -583,29 +647,37 @@ def ejecutar_ciclo_shadow(
             fixture=fx,
             resultado=res_shadow,
             alineacion=alineacion,
+            cuota=cuota_partido,
             n_partidos_entrenamiento=n_partidos_train,
             snapshots_dir=store.base_dir,
         )
-        if not dry_run and predictions_path is not None:
-            anexar_prediccion_shadow(predictions_path, pred)
+        if not dry_run:
+            if predictions_path is not None:
+                anexar_prediccion_shadow(predictions_path, pred)
+            if odds_path is not None and cuota_partido is not None:
+                anexar_cuota_jsonl(odds_path, cuota_partido)
 
         estado_final = EstadoAccionSnapshot.DRY_RUN if dry_run else EstadoAccionSnapshot.CONGELADO
-        detalle_planilla = ""
+        detalle_partes: list[str] = []
         if horizonte == HorizonteSnapshot.T_45M:
-            detalle_planilla = (
+            detalle_partes.append(
                 "planilla=confirmada"
                 if (alineacion is not None and alineacion.confirmada)
                 else "planilla=no_disponible"
             )
+        if cuota_partido is not None:
+            o_h, o_d, o_a = cuota_partido.cuotas_consenso_1x2
+            detalle_partes.append(f"cuotas=({o_h:.2f},{o_d:.2f},{o_a:.2f})[{cuota_partido.fuente}]")
         resultados.append(
             ResultadoFixtureRunner(
                 fixture=fx,
                 horizonte=horizonte,
                 estado=estado_final,
-                detalle=detalle_planilla,
+                detalle=" | ".join(detalle_partes),
                 resultado_shadow=res_shadow,
                 prediccion=pred,
                 alineacion=alineacion,
+                cuota=cuota_partido,
             )
         )
 
@@ -642,6 +714,7 @@ def formatear_reporte_runner(reporte: ReporteShadowRunner) -> str:
         + (f" (dry-run: {reporte.simulados_dry_run})" if reporte.dry_run else ""),
         f"Omitidos (ya congelados) : {reporte.omitidos_existentes}",
         f"Diferidos (sin planilla) : {reporte.diferidos_planilla}",
+        f"Cuotas 1X2 capturadas    : {reporte.cuotas_capturadas}",
         f"Errores                  : {reporte.errores}",
     ]
     if reporte.proximo_fixture is not None:
@@ -704,6 +777,17 @@ def _construir_parser_cli() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_PREDICTIONS_PATH,
         help=f"Archivo JSONL append-only de predicciones (default: {DEFAULT_PREDICTIONS_PATH}).",
+    )
+    parser.add_argument(
+        "--odds-out",
+        type=Path,
+        default=DEFAULT_ODDS_SHADOW_PATH,
+        help=f"Archivo JSONL append-only de cuotas 1X2 (default: {DEFAULT_ODDS_SHADOW_PATH}).",
+    )
+    parser.add_argument(
+        "--skip-odds",
+        action="store_true",
+        help="Omite la captura de cuotas 1X2 pre-partido en este ciclo.",
     )
     parser.add_argument(
         "--events-input",
@@ -806,6 +890,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         refrescar_cache_incompleto=True,
     )
     store = TemporalFeatureStore(args.snapshots_dir)
+    odds_connector = (
+        None if args.skip_odds else construir_conector_cuotas_default(timeout_seconds=args.timeout)
+    )
 
     reporte = ejecutar_ciclo_shadow(
         connector=connector,
@@ -813,6 +900,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ahora_utc=ahora_utc,
         events_path=args.events_input,
         predictions_path=args.predictions_out,
+        odds_connector=odds_connector,
+        odds_path=None if args.skip_odds else args.odds_out,
         temporadas_entrenamiento=args.seasons,
         ventanas=ventanas,
         usar_factores_locales=args.usar_factores_locales,

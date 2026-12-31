@@ -65,17 +65,19 @@ make radar-dry-run     # Evalúa el pre-filtro local (~85%+ ahorro de llamadas L
 
 ---
 
-## 📊 Benchmark Baseline (Walk-Forward)
+## 📊 Benchmark Baseline (Walk-Forward vs. Mercado *devig*)
 
-Validación cronológica estrictamente fuera de muestra (`make benchmark`) sobre **1.200 partidos** de Primera División de Chile descargados desde ESPN (`chi.1`, temporadas 2022–2026; evaluación en 960 partidos de 2023–2026 con ventana expansiva y reentrenamiento semanal):
+Validación cronológica estrictamente fuera de muestra (`make benchmark`) sobre **1.200 partidos** de Primera División de Chile descargados desde ESPN (`chi.1`, temporadas 2022–2026; **1.182/1.200** con cuotas de cierre 1X2 reales de ESPN Core vía `make backfill-odds`; evaluación en 960 partidos de 2023–2026, 942 con cuota de cierre, ventana expansiva y reentrenamiento semanal):
 
-| Modelo | Partidos ($N$) | Log-Loss | Brier Score | RPS | Accuracy | $\Delta$ LL vs Uniforme |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `dixon_coles_base` | 960 | **1.0489** | 0.6283 | 0.2277 | 46.9% | **-0.0497** |
-| `dixon_coles_factores_cl` | 960 | 1.0490 | **0.6279** | **0.2276** | 46.7% | **-0.0497** |
-| `uniforme_1x2` | 960 | 1.0986 | 0.6667 | 0.2408 | 46.3% | +0.0000 |
+| Modelo | Partidos ($N$) | Log-Loss | Brier Score | RPS | Accuracy | $\Delta$ LL vs Uniforme | $\Delta$ LL vs Mercado |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dixon_coles_base` | 960 | **1.0489** | 0.6283 | 0.2277 | 46.9% | **-0.0497** | **+0.0384** |
+| `dixon_coles_factores_cl` | 960 | 1.0490 | **0.6279** | **0.2276** | 46.7% | **-0.0497** | +0.0387 |
+| `uniforme_1x2` | 960 | 1.0986 | 0.6667 | 0.2408 | 46.3% | +0.0000 | N/A |
+| `mercado_devig_potencia` | 942 | **1.0127** | **0.6060** | **0.2158** | **51.0%** | -0.0859 | +0.0000 |
+| `mercado_devig_proporcional` | 942 | 1.0146 | 0.6075 | 0.2163 | 51.0% | -0.0840 | +0.0019 |
 
-> *Nota:* la columna de mercado (*devig*) quedará activa al integrar cuotas de cierre 1X2 (CSV enriquecido o conector de cuotas).
+> *Lectura empírica:* el método de potencia supera al proporcional (`1.0127` vs `1.0146`), confirmando corrección de sesgo *favorite-longshot*, y fija un techo exigente (`+0.0384` Log-Loss sobre Dixon-Coles puro) para evaluar el aporte real de $\delta_{\text{XI}}$, xG y noticias en Fases 5 y 6.
 
 ---
 
@@ -102,6 +104,7 @@ futbol-cl-intel/
 │   ├── ingesta/
 │   │   ├── catalogo.py         # 26 clubes chilenos, alias, altitud y superficie
 │   │   ├── stats.py            # Conector ESPN chi.1 (histórico, fixtures, planillas) + CSV
+│   │   ├── odds.py             # Cuotas 1X2 pre-partido y de cierre (The Odds API + ESPN Core)
 │   │   └── rss.py              # Colector RSS multi-fuente + JSONL append-only
 │   ├── noticias/
 │   │   ├── schemas.py          # Contratos Pydantic NewsEvent y taxonomía discreta
@@ -122,7 +125,7 @@ futbol-cl-intel/
 │   │   └── calibracion.py      # Calibración regularizada L2 (α_XI, τ) y ablación multimodal
 │   └── reportes/
 │       └── radar.py            # Producto 1: boletín pre-fecha MD/HTML + asimetría mediática
-├── tests/                      # 15 módulos de pruebas unitarias e integración
+├── tests/                      # 16 módulos de pruebas unitarias e integración
 ├── Makefile                    # Atajos de desarrollo, benchmark y captura RSS
 ├── pyproject.toml              # Dependencias y configuración (uv, pytest, ruff)
 └── .env.example                # Plantilla de credenciales locales
@@ -151,7 +154,10 @@ make check
 | `make lint` | Verifica lint y formato con `ruff` |
 | `make format` | Formatea código y aplica correcciones automáticas de `ruff` |
 | `make check` | Ejecuta `lint` + `test` |
-| `make benchmark` | Corre validación *walk-forward* y ablación baseline (2022–2026) |
+| `make benchmark` | Corre validación *walk-forward* y ablación baseline (2022–2026) con cuotas *devig* |
+| `make backfill-odds` | Descarga incremental de cuotas de cierre 1X2 históricas (2022–2026) desde ESPN Core |
+| `make fetch-odds` | Consulta cuotas 1X2 en vivo para próximos partidos (The Odds API → ESPN Core) |
+| `make eval-multimodal` | Ejecuta ablación multimodal (`Baseline` vs `T-24h` vs `T-45m` vs mercado *devig*) |
 | `make capture-rss` | Captura local *append-only* de los 6 feeds RSS chilenos |
 | `make pull-shadow-rss` | Sincroniza `data/raw/rss/noticias_raw.jsonl` desde `origin/data-shadow` |
 | `make pull-shadow-all` | Sincroniza RSS, eventos deduplicados, cursor y snapshots/predicciones desde `origin/data-shadow` |
@@ -223,6 +229,6 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 | **Extracción LLM incremental** | Workflow encadenado (`extract-news.yml`) con cursor `extractor_state.json`, pre-filtro afinado y cadena fallback multi-proveedor (`groq` → `gemini` → `openrouter` → `nvidia`) | ✅ En operación |
 | **Orquestación de fixtures y cortes** | Runner CLI (`features.runner`) + workflow (`freeze-snapshots.yml`) para congelar automáticamente snapshots `T-24h` y `T-45m` con planillas ESPN `summary` | ✅ Implementado (listo para fecha 2027) |
 | **Datos de jugadores (`δ_XI`) y xG** | Conector de métricas individuales por 90 min (`PerfilJugadorXI`) y xG/xGA por partido | ⏳ Pendiente |
-| **Cuotas de cierre 1X2** | Registro automatizado de cuotas de cierre para benchmark contra probabilidades *devig* reales | ⏳ Pendiente |
+| **Cuotas de cierre 1X2** | Conectores pre-partido e históricos (`ingesta.odds`: The Odds API + ESPN Core), congelamiento en `cuotas_shadow.jsonl`, cruce en `calibracion.py` y benchmark real (`1.182/1.200` partidos 2022–2026) | ✅ Completado |
 | **Radar de inteligencia (Producto 1)** | Boletín pre-fecha MD/HTML (`reportes.radar` + `radar-report.yml`) con alertas confirmadas (`c_e = 1`), rumores aparte, 1X2 base vs. ajustada y diagnóstico de asimetría mediática | ✅ Completado |
 | **Calibración empírica L2** | Acumular $\ge 100$ partidos en *shadow mode* y ejecutar ablación multimodal real (`Baseline` vs `T-24h` vs `T-45m` vs mercado) | ⏳ Pendiente |

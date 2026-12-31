@@ -20,6 +20,12 @@ from evaluacion.metricas import (
     resultado_desde_goles,
     resumen_evaluacion_1x2,
 )
+from ingesta.odds import (
+    DEFAULT_HISTORICAL_ODDS_PATH,
+    backfill_cuotas_espn,
+    cargar_cuotas_jsonl,
+    enriquecer_partidos_con_cuotas,
+)
 from ingesta.stats import ESPNChileConnector, RegistroPartido, cargar_partidos_csv
 from modelo.dixon_coles import L2_REG_DEFAULT, XI_DEFAULT, DixonColesModel
 
@@ -317,6 +323,18 @@ def formatear_reporte_walk_forward(resultados: Sequence[ResultadoWalkForward]) -
                 f"{mk.brier_score:.4f} | {mk.rps:.4f} | {mk.accuracy:.3f} | "
                 f"{mk.log_loss - u.log_loss:+.4f} | +0.0000 |"
             )
+        if ref.metricas_mercado_proporcional is not None:
+            mkp = ref.metricas_mercado_proporcional
+            delta_prop = (
+                f"{mkp.log_loss - ref.metricas_mercado_potencia.log_loss:+.4f}"
+                if ref.metricas_mercado_potencia is not None
+                else "N/A"
+            )
+            lineas.append(
+                f"| mercado_devig_proporcional | {mkp.n_partidos} | {mkp.log_loss:.4f} | "
+                f"{mkp.brier_score:.4f} | {mkp.rps:.4f} | {mkp.accuracy:.3f} | "
+                f"{mkp.log_loss - u.log_loss:+.4f} | {delta_prop} |"
+            )
     return "\n".join(lineas)
 
 
@@ -344,6 +362,25 @@ def _cli() -> None:
         help="Directorio de caché local para payloads crudos de ESPN.",
     )
     parser.add_argument(
+        "--odds-jsonl",
+        type=Path,
+        default=DEFAULT_HISTORICAL_ODDS_PATH,
+        help=(
+            "Archivo JSONL de cuotas 1X2 históricas para enriquecer partidos y activar "
+            f"ΔLL vs Mercado (default: {DEFAULT_HISTORICAL_ODDS_PATH}, si existe)."
+        ),
+    )
+    parser.add_argument(
+        "--fetch-missing-odds",
+        action="store_true",
+        help="Descarga desde ESPN Core las cuotas históricas faltantes antes de evaluar.",
+    )
+    parser.add_argument(
+        "--no-odds",
+        action="store_true",
+        help="Omite el enriquecimiento con cuotas históricas incluso si existe `--odds-jsonl`.",
+    )
+    parser.add_argument(
         "--min-train",
         type=int,
         default=240,
@@ -365,6 +402,14 @@ def _cli() -> None:
         conector = ESPNChileConnector(cache_dir=args.cache_dir)
         partidos = conector.fetch_multi_season_records(args.seasons)
 
+    if not args.no_odds and args.odds_jsonl is not None:
+        if args.fetch_missing_odds:
+            backfill_cuotas_espn(partidos, output_path=args.odds_jsonl)
+        if args.odds_jsonl.is_file():
+            cuotas_hist = cargar_cuotas_jsonl(args.odds_jsonl)
+            partidos = enriquecer_partidos_con_cuotas(partidos, cuotas_hist)
+
+    n_con_cuotas = sum(1 for p in partidos if p.cuotas_1x2 is not None)
     ablacion = ejecutar_ablacion_baseline(
         partidos,
         min_partidos_entrenamiento=args.min_train,
@@ -373,7 +418,9 @@ def _cli() -> None:
         l2_reg=args.l2,
     )
     resultados = list(ablacion.values())
-    print(f"Total partidos cargados: {len(partidos)}")
+    print(
+        f"Total partidos cargados: {len(partidos)} (con cuotas 1X2: {n_con_cuotas}/{len(partidos)})"
+    )
     print(formatear_reporte_walk_forward(resultados))
     print("\nDesglose por temporada (dixon_coles_base):")
     for season, met in ablacion["dixon_coles_base"].metricas_por_temporada.items():

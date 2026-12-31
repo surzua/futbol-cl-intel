@@ -125,6 +125,10 @@ class TestWalkForward:
         fechas = [p.fecha_utc for p in res.predicciones]
         assert fechas == sorted(fechas)
 
+        tabla = formatear_reporte_walk_forward([res])
+        assert "mercado_devig_potencia" in tabla
+        assert "mercado_devig_proporcional" in tabla
+
     def test_ablacion_baseline_y_formateo_reporte(self) -> None:
         partidos = _generar_dataset_walk_forward(seed=77, n_vueltas=4, incluir_cuotas=False)
         ablacion = ejecutar_ablacion_baseline(
