@@ -1,6 +1,6 @@
 {
-  "updated_at_utc": "2026-12-31T19:00:54.402010+00:00",
-  "total_processed": 616,
+  "updated_at_utc": "2026-12-31T20:01:02.928158+00:00",
+  "total_processed": 623,
   "total_llm_calls": 33,
   "total_eventos_extraidos": 12,
   "processed_item_ids": [
@@ -23,6 +23,7 @@
     "0648b658b73afb419c83dbe3",
     "067734dd189dea7a6e9eb43e",
     "074a83421ad57bfbfd643190",
+    "07ac739196ce9e7ff696759b",
     "07d00432a40f539bf68f74cd",
     "08cb81b54c3a1eba1834c67c",
     "08e4b2c9d44c17e0d35311be",
@@ -109,11 +110,13 @@
     "34b4268f1ade9a70b1b5fa56",
     "35a0ff33a091647774ba179d",
     "35f0acf07210fd857f7eefd4",
+    "367ebb226d846863b4dd6ced",
     "3697cd4de911558a20e23375",
     "36adcf72f6eb1eac8ce253ce",
     "36af5f77369ffe00d254b16c",
     "36b74c1a522791112c225d74",
     "36c2e65ca71503b93f298b0d",
+    "36e0362b7db27ac32f671352",
     "37db490c91b42fb0c795a3b5",
     "380d0c7a80523d77f4e5b237",
     "38a6e5261fc6fa7f0a234a1c",
@@ -129,6 +132,7 @@
     "3b9d9efeeb864c72cba1329f",
     "3bb02dbf72e23f67367447db",
     "3bd39d018c24f4916126a2c3",
+    "3bed5d20385373a73dcb2751",
     "3bff4a5daa558d7dde403bb1",
     "3c5623ec53c151b83a2cdbec",
     "3ca7cd53f58f3b07327279b8",
@@ -304,6 +308,7 @@
     "7e423c8d0efee15aba16769c",
     "7e8e6a0efad374dbf277bbd2",
     "7eda9edcef8c3879c6dd6714",
+    "7f0503e6623241269cf9695f",
     "7f0fa319f230eb7109861073",
     "7f3340ee5181af240f05a5cd",
     "7f39b27273d60ff605fca910",
@@ -346,6 +351,7 @@
     "8f4fa2d1674e1959cbcf7ade",
     "8f63fe5bc0ea3c0e522cd475",
     "913fce2fd859c4226952bae3",
+    "918d6cf46c4285ffb75e9172",
     "91cf98ef638fa25b499c7d04",
     "922f1716aecc8ab8a86e6f73",
     "925b20257e3f8c9f03ce016a",
@@ -619,6 +625,7 @@
     "ff203d9c65f52e2144323d86",
     "ff62f971887c2b361ed71740",
     "ffd0cce515fbe0e8609cbb50",
-    "ffe98d34f77206d9fe1858cf"
+    "ffe98d34f77206d9fe1858cf",
+    "fff15a2a1db7850492f8b1fb"
   ]
 }
