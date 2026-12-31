@@ -1,4 +1,4 @@
-.PHONY: sync test lint format check benchmark capture-rss clean
+.PHONY: sync test lint format check benchmark capture-rss radar-dry-run clean
 
 sync:
 	uv sync
@@ -21,6 +21,9 @@ benchmark:
 
 capture-rss:
 	uv run python -m ingesta.rss
+
+radar-dry-run:
+	uv run python -m noticias.extractor --dry-run
 
 clean:
 	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage
