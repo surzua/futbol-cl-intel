@@ -73,16 +73,18 @@ jobs:
       - name: Ejecutar extracción incremental de eventos NewsEvent
         id: run_extract
         env:
-          # Cadena de fallback multi-proveedor (free tiers + comerciales)
-          LLM_PROVIDERS: ${{ secrets.LLM_PROVIDERS || vars.LLM_PROVIDERS || '' }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || vars.GEMINI_MODEL || '' }}
+          # Cadena de fallback multi-proveedor / multi-modelo (free tiers + comerciales)
+          LLM_PROVIDERS: ${{ secrets.LLM_PROVIDERS || vars.LLM_PROVIDERS || 'groq:openai/gpt-oss-120b,gemini:gemini-3.5-flash-lite,gemini:gemini-3-flash-preview,groq:openai/gpt-oss-20b,openrouter:nvidia/nemotron-3.5-super-vl:free,nvidia:thinkingmachines/inkling-2-small,openrouter:z-ai/glm-5.3:free' }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           GROQ_MODEL: ${{ secrets.GROQ_MODEL || vars.GROQ_MODEL || '' }}
-          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
-          CEREBRAS_MODEL: ${{ secrets.CEREBRAS_MODEL || vars.CEREBRAS_MODEL || '' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || vars.GEMINI_MODEL || '' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENROUTER_MODEL: ${{ secrets.OPENROUTER_MODEL || vars.OPENROUTER_MODEL || '' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_MODEL: ${{ secrets.NVIDIA_MODEL || vars.NVIDIA_MODEL || '' }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          CEREBRAS_MODEL: ${{ secrets.CEREBRAS_MODEL || vars.CEREBRAS_MODEL || '' }}
           MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
           MISTRAL_MODEL: ${{ secrets.MISTRAL_MODEL || vars.MISTRAL_MODEL || '' }}
           GITHUB_MODELS_TOKEN: ${{ secrets.GITHUB_MODELS_TOKEN }}
@@ -109,7 +111,7 @@ jobs:
           fi
 
           HAS_KEY=false
-          for k in "$GEMINI_API_KEY" "$GROQ_API_KEY" "$CEREBRAS_API_KEY" "$OPENROUTER_API_KEY" "$MISTRAL_API_KEY" "$GITHUB_MODELS_TOKEN" "$OPENAI_API_KEY" "$LLM_API_KEY"; do
+          for k in "$GROQ_API_KEY" "$GEMINI_API_KEY" "$OPENROUTER_API_KEY" "$NVIDIA_API_KEY" "$CEREBRAS_API_KEY" "$MISTRAL_API_KEY" "$GITHUB_MODELS_TOKEN" "$OPENAI_API_KEY" "$LLM_API_KEY"; do
             if [ -n "$k" ]; then
               HAS_KEY=true
               break

@@ -42,6 +42,7 @@ from noticias.schemas import CategoriaEvento, NewsEvent
 
 MAX_ANTIGUEDAD_DIAS_DEFAULT: float = 14.0
 MAX_RESUMEN_PROMPT_CHARS: int = 1500
+_USER_AGENT: str = "futbol-cl-intel/0.1 (+https://github.com/surzua/futbol-cl-intel)"
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,20 +59,40 @@ class ConfigProveedorLLM:
 
 
 PROVEEDORES_LLM_CATALOGO: dict[str, ConfigProveedorLLM] = {
-    "gemini": ConfigProveedorLLM(
-        nombre="gemini",
-        tipo="gemini",
-        env_api_key="GEMINI_API_KEY",
-        env_model="GEMINI_MODEL",
-        modelo_default="gemini-2.5-flash",
-    ),
     "groq": ConfigProveedorLLM(
         nombre="groq",
         tipo="openai_compatible",
         env_api_key="GROQ_API_KEY",
         env_model="GROQ_MODEL",
-        modelo_default="llama-3.3-70b-versatile",
+        modelo_default="openai/gpt-oss-120b",
         base_url="https://api.groq.com/openai/v1",
+    ),
+    "gemini": ConfigProveedorLLM(
+        nombre="gemini",
+        tipo="gemini",
+        env_api_key="GEMINI_API_KEY",
+        env_model="GEMINI_MODEL",
+        modelo_default="gemini-3.5-flash-lite",
+    ),
+    "openrouter": ConfigProveedorLLM(
+        nombre="openrouter",
+        tipo="openai_compatible",
+        env_api_key="OPENROUTER_API_KEY",
+        env_model="OPENROUTER_MODEL",
+        modelo_default="nvidia/nemotron-3.5-super-vl:free",
+        base_url="https://openrouter.ai/api/v1",
+        extra_headers=(
+            ("HTTP-Referer", "https://github.com/surzua/futbol-cl-intel"),
+            ("X-Title", "futbol-cl-intel"),
+        ),
+    ),
+    "nvidia": ConfigProveedorLLM(
+        nombre="nvidia",
+        tipo="openai_compatible",
+        env_api_key="NVIDIA_API_KEY",
+        env_model="NVIDIA_MODEL",
+        modelo_default="thinkingmachines/inkling-2-small",
+        base_url="https://integrate.api.nvidia.com/v1",
     ),
     "cerebras": ConfigProveedorLLM(
         nombre="cerebras",
@@ -80,18 +101,6 @@ PROVEEDORES_LLM_CATALOGO: dict[str, ConfigProveedorLLM] = {
         env_model="CEREBRAS_MODEL",
         modelo_default="llama-3.3-70b",
         base_url="https://api.cerebras.ai/v1",
-    ),
-    "openrouter": ConfigProveedorLLM(
-        nombre="openrouter",
-        tipo="openai_compatible",
-        env_api_key="OPENROUTER_API_KEY",
-        env_model="OPENROUTER_MODEL",
-        modelo_default="meta-llama/llama-3.3-70b-instruct:free",
-        base_url="https://openrouter.ai/api/v1",
-        extra_headers=(
-            ("HTTP-Referer", "https://github.com/surzua/futbol-cl-intel"),
-            ("X-Title", "futbol-cl-intel"),
-        ),
     ),
     "mistral": ConfigProveedorLLM(
         nombre="mistral",
@@ -120,10 +129,11 @@ PROVEEDORES_LLM_CATALOGO: dict[str, ConfigProveedorLLM] = {
 }
 
 ORDEN_FALLBACK_DEFAULT: tuple[str, ...] = (
-    "gemini",
     "groq",
-    "cerebras",
+    "gemini",
     "openrouter",
+    "nvidia",
+    "cerebras",
     "mistral",
     "github",
     "openai",
@@ -558,6 +568,7 @@ class OpenAICompatibleClient:
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": _USER_AGENT,
             **self.extra_headers,
         }
         req = urllib.request.Request(
@@ -626,14 +637,34 @@ class GeminiClient:
         self,
         *,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         timeout_seconds: float = 30.0,
         nombre: str = "gemini",
+        thinking_budget: int | None = 0,
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.timeout_seconds = float(timeout_seconds)
         self.nombre = nombre
+        self.thinking_budget = thinking_budget
+
+    def _enviar(self, payload: dict[str, Any]) -> str:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        )
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+                "User-Agent": _USER_AGENT,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return str(data["candidates"][0]["content"]["parts"][0]["text"])
 
     def complete_json(
         self,
@@ -641,28 +672,28 @@ class GeminiClient:
         user_prompt: str,
         json_schema: dict[str, Any],
     ) -> str:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
-        )
+        gen_config: dict[str, Any] = {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+            "responseSchema": adaptar_schema_gemini(json_schema),
+        }
+        if self.thinking_budget is not None:
+            gen_config["thinkingConfig"] = {"thinkingBudget": self.thinking_budget}
+
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {
-                "temperature": 0.0,
-                "responseMimeType": "application/json",
-                "responseSchema": adaptar_schema_gemini(json_schema),
-            },
+            "generationConfig": gen_config,
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return str(data["candidates"][0]["content"]["parts"][0]["text"])
+        try:
+            return self._enviar(payload)
+        except urllib.error.HTTPError as exc:
+            # Si el modelo no admite `thinkingConfig`, desactivar y reintentar una vez.
+            if exc.code == 400 and self.thinking_budget is not None:
+                self.thinking_budget = None
+                gen_config.pop("thinkingConfig", None)
+                return self._enviar(payload)
+            raise
 
 
 def _es_error_fatal_proveedor(exc: Exception) -> bool:
@@ -745,23 +776,34 @@ class FallbackLLMClient:
         raise RuntimeError("Fallaron todos los proveedores LLM en fallback: " + " | ".join(errores))
 
 
+def _parsear_entrada_proveedor(entrada: str) -> tuple[str, str]:
+    """Parsea `'proveedor'` o `'proveedor:modelo'` (respetando sufijos como `:free`)."""
+    limpia = entrada.strip()
+    if ":" in limpia:
+        prov, modelo = limpia.split(":", 1)
+        return prov.strip().casefold(), modelo.strip()
+    return limpia.casefold(), ""
+
+
 def _construir_cliente_desde_catalogo(
     nombre: str,
     *,
     api_key: str,
     model_override: str = "",
     base_url_override: str = "",
-) -> LLMClient:
+    etiqueta: str = "",
+) -> tuple[str, LLMClient]:
     cfg = PROVEEDORES_LLM_CATALOGO[nombre]
     modelo = model_override or os.environ.get(cfg.env_model, "").strip() or cfg.modelo_default
+    nombre_cliente = etiqueta or nombre
     if cfg.tipo == "gemini":
-        return GeminiClient(api_key=api_key, model=modelo, nombre=nombre)
+        return modelo, GeminiClient(api_key=api_key, model=modelo, nombre=nombre_cliente)
     base_url = base_url_override or cfg.base_url
-    return OpenAICompatibleClient(
+    return modelo, OpenAICompatibleClient(
         api_key=api_key,
         model=modelo,
         base_url=base_url,
-        nombre=nombre,
+        nombre=nombre_cliente,
         extra_headers=cfg.extra_headers,
     )
 
@@ -770,22 +812,25 @@ def crear_cliente_llm_desde_env() -> LLMClient:
     """Construye un `LLMClient` (o `FallbackLLMClient`) a partir de variables de entorno.
 
     Soporta dos modos (combinables):
-        1. **Cadena de fallback multi-proveedor (recomendado para free tiers):**
-           Define las API keys disponibles (`GEMINI_API_KEY`, `GROQ_API_KEY`,
-           `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`,
-           `GITHUB_MODELS_TOKEN`, `OPENAI_API_KEY`) y opcionalmente el orden en
-           `LLM_PROVIDERS=gemini,groq,cerebras,openrouter`.
+        1. **Cadena de fallback multi-proveedor / multi-modelo (recomendado para free tiers):**
+           Define las API keys disponibles (`GROQ_API_KEY`, `GEMINI_API_KEY`,
+           `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `CEREBRAS_API_KEY`, `MISTRAL_API_KEY`,
+           `GITHUB_MODELS_TOKEN`, `OPENAI_API_KEY`) y opcionalmente el orden exacto con
+           sintaxis `proveedor` o `proveedor:modelo` en `LLM_PROVIDERS`, por ejemplo:
+           `LLM_PROVIDERS=groq:openai/gpt-oss-120b,gemini:gemini-3.5-flash-lite,gemini:gemini-3-flash-preview`
         2. **Modo legado de proveedor único:**
            `LLM_PROVIDER` + `LLM_API_KEY` (+ opcional `LLM_MODEL`, `LLM_BASE_URL`).
     """
     raw_lista = os.environ.get("LLM_PROVIDERS", "").strip()
-    orden_solicitado: list[str]
+    entradas_solicitadas: list[tuple[str, str]]
     if raw_lista:
-        orden_solicitado = [p.strip().casefold() for p in raw_lista.split(",") if p.strip()]
+        entradas_solicitadas = [
+            _parsear_entrada_proveedor(item) for item in raw_lista.split(",") if item.strip()
+        ]
         desconocidos = [
-            p
-            for p in orden_solicitado
-            if p not in PROVEEDORES_LLM_CATALOGO and p != "openai_compatible"
+            prov
+            for prov, _ in entradas_solicitadas
+            if prov not in PROVEEDORES_LLM_CATALOGO and prov != "openai_compatible"
         ]
         if desconocidos:
             soportados = ", ".join(ORDEN_FALLBACK_DEFAULT)
@@ -794,16 +839,14 @@ def crear_cliente_llm_desde_env() -> LLMClient:
                 f"Usa valores de: {soportados}."
             )
     else:
-        orden_solicitado = list(ORDEN_FALLBACK_DEFAULT)
+        entradas_solicitadas = [(p, "") for p in ORDEN_FALLBACK_DEFAULT]
 
     cadena: list[tuple[str, LLMClient]] = []
-    vistas: set[str] = set()
+    pares_vistos: set[tuple[str, str]] = set()
 
-    # 1) Recolectar proveedores configurados con su propia variable de API key.
-    for nombre in orden_solicitado:
-        clave_canon = "openai" if nombre == "openai_compatible" else nombre
-        if clave_canon in vistas:
-            continue
+    # 1) Recolectar proveedores/modelos configurados con su propia variable de API key.
+    for prov, modelo_explicito in entradas_solicitadas:
+        clave_canon = "openai" if prov == "openai_compatible" else prov
         cfg = PROVEEDORES_LLM_CATALOGO[clave_canon]
         api_key = os.environ.get(cfg.env_api_key, "").strip()
         if not api_key:
@@ -811,17 +854,19 @@ def crear_cliente_llm_desde_env() -> LLMClient:
         base_url_override = (
             os.environ.get("LLM_BASE_URL", "").strip() if clave_canon == "openai" else ""
         )
-        cadena.append(
-            (
-                clave_canon,
-                _construir_cliente_desde_catalogo(
-                    clave_canon,
-                    api_key=api_key,
-                    base_url_override=base_url_override,
-                ),
-            )
+        etiqueta = f"{clave_canon}:{modelo_explicito}" if modelo_explicito else clave_canon
+        modelo_resuelto, cliente = _construir_cliente_desde_catalogo(
+            clave_canon,
+            api_key=api_key,
+            model_override=modelo_explicito,
+            base_url_override=base_url_override,
+            etiqueta=etiqueta,
         )
-        vistas.add(clave_canon)
+        par = (clave_canon, modelo_resuelto)
+        if par in pares_vistos:
+            continue
+        cadena.append((etiqueta, cliente))
+        pares_vistos.add(par)
 
     # 2) Compatibilidad con variables genéricas LLM_PROVIDER / LLM_API_KEY / LLM_MODEL.
     legacy_key = os.environ.get("LLM_API_KEY", "").strip()
@@ -840,24 +885,24 @@ def crear_cliente_llm_desde_env() -> LLMClient:
                 f"Proveedor LLM no soportado: {legacy_provider!r}. Usa uno de: {soportados}."
             )
 
-        if clave_legacy not in vistas:
-            cliente_legacy = _construir_cliente_desde_catalogo(
-                clave_legacy,
-                api_key=legacy_key,
-                model_override=legacy_model,
-                base_url_override=legacy_base_url,
-            )
-            # Si no se especificó LLM_PROVIDERS explícito, priorizar el proveedor legado.
+        modelo_resuelto, cliente_legacy = _construir_cliente_desde_catalogo(
+            clave_legacy,
+            api_key=legacy_key,
+            model_override=legacy_model,
+            base_url_override=legacy_base_url,
+        )
+        par_legacy = (clave_legacy, modelo_resuelto)
+        if par_legacy not in pares_vistos:
             if not raw_lista:
                 cadena.insert(0, (clave_legacy, cliente_legacy))
             else:
                 cadena.append((clave_legacy, cliente_legacy))
-            vistas.add(clave_legacy)
+            pares_vistos.add(par_legacy)
 
     if not cadena:
         raise ConfiguracionLLMError(
-            "Faltan credenciales LLM en el entorno (ej. GEMINI_API_KEY, GROQ_API_KEY, "
-            "CEREBRAS_API_KEY, OPENROUTER_API_KEY o LLM_API_KEY). "
+            "Faltan credenciales LLM en el entorno (ej. GROQ_API_KEY, GEMINI_API_KEY, "
+            "OPENROUTER_API_KEY, NVIDIA_API_KEY o LLM_API_KEY). "
             "Configura `.env` (ver `.env.example`) o inyecta un `LLMClient` explícito."
         )
 

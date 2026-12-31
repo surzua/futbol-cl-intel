@@ -292,6 +292,7 @@ class TestExtraccionEstructuradaYAnclaje:
             "LLM_PROVIDERS",
             "GEMINI_API_KEY",
             "GROQ_API_KEY",
+            "NVIDIA_API_KEY",
             "CEREBRAS_API_KEY",
             "OPENROUTER_API_KEY",
             "MISTRAL_API_KEY",
@@ -626,6 +627,7 @@ class TestCadenaFallbackLLM:
             "LLM_PROVIDERS",
             "GEMINI_API_KEY",
             "GROQ_API_KEY",
+            "NVIDIA_API_KEY",
             "CEREBRAS_API_KEY",
             "OPENROUTER_API_KEY",
             "MISTRAL_API_KEY",
@@ -637,20 +639,33 @@ class TestCadenaFallbackLLM:
         monkeypatch.setenv("GEMINI_API_KEY", "key-gemini")
         monkeypatch.setenv("GROQ_API_KEY", "key-groq")
         monkeypatch.setenv("OPENROUTER_API_KEY", "key-or")
+        monkeypatch.setenv("NVIDIA_API_KEY", "key-nv")
 
         cliente = crear_cliente_llm_desde_env()
         assert isinstance(cliente, FallbackLLMClient)
-        assert cliente.nombres_proveedores == ("gemini", "groq", "openrouter")
+        assert cliente.nombres_proveedores == ("groq", "gemini", "openrouter", "nvidia")
 
-        # Respetar orden explícito en LLM_PROVIDERS
-        monkeypatch.setenv("LLM_PROVIDERS", "groq,gemini")
+        # Respetar orden explícito y sintaxis proveedor:modelo (incluyendo :free)
+        monkeypatch.setenv(
+            "LLM_PROVIDERS",
+            "groq:openai/gpt-oss-120b,gemini:gemini-3.5-flash-lite,"
+            "gemini:gemini-3-flash-preview,openrouter:nvidia/nemotron-3.5-super-vl:free,"
+            "nvidia:thinkingmachines/inkling-2-small",
+        )
         cliente_orden = crear_cliente_llm_desde_env()
         assert isinstance(cliente_orden, FallbackLLMClient)
-        assert cliente_orden.nombres_proveedores == ("groq", "gemini")
+        assert cliente_orden.nombres_proveedores == (
+            "groq:openai/gpt-oss-120b",
+            "gemini:gemini-3.5-flash-lite",
+            "gemini:gemini-3-flash-preview",
+            "openrouter:nvidia/nemotron-3.5-super-vl:free",
+            "nvidia:thinkingmachines/inkling-2-small",
+        )
 
         # Proveedor único retorna cliente directo sin envoltorio
         monkeypatch.delenv("GROQ_API_KEY")
         monkeypatch.delenv("OPENROUTER_API_KEY")
+        monkeypatch.delenv("NVIDIA_API_KEY")
         monkeypatch.delenv("LLM_PROVIDERS")
         cliente_unico = crear_cliente_llm_desde_env()
         assert isinstance(cliente_unico, GeminiClient)

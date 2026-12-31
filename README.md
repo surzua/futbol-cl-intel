@@ -156,11 +156,11 @@ make check
 
 ### Configuración de entorno (opcional para extracción LLM)
 
-Copia `.env.example` a `.env` para habilitar la extracción estructurada con **cadena automática de fallback** entre proveedores gratuitos o comerciales (`gemini` → `groq` → `cerebras` → `openrouter` → `mistral` → `github` → `openai`):
+Copia `.env.example` a `.env` para habilitar la extracción estructurada con **cadena automática de fallback multi-modelo** entre proveedores gratuitos o comerciales (`groq` → `gemini` → `openrouter` → `nvidia` → `cerebras` → `mistral` → `github` → `openai`):
 
 ```bash
 cp .env.example .env
-# Completa una o más API keys (ej. GEMINI_API_KEY, GROQ_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY)
+# Completa una o más API keys (ej. GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, NVIDIA_API_KEY)
 make extract-news
 ```
 
