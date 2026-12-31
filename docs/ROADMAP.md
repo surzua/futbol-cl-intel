@@ -36,21 +36,21 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 
 ---
 
-### Fase 2 — Orquestador de calendario y congelamiento automático de snapshots (`T-24h` / `T-45m`) *(Prioridad alta)*
+### Fase 2 — Orquestador de calendario y congelamiento automático de snapshots (`T-24h` / `T-45m`) *(✅ Implementada — lista para primera fecha en vivo)*
 
 **Objetivo:** empezar a acumular los 100–150 partidos reales en *shadow mode* con cortes estrictos anti-*leakage* (`T-24h` y `T-45m`).
 
 * **Prerrequisitos:** Fase 1 operativa (o al menos eventos `NewsEvent` disponibles; si aún no existe Fase 3, $\delta_{\text{XI}}$ arranca en `0.0` y se va enriqueciendo después).
 * **Tareas:**
-  * [ ] Extender `src/ingesta/stats.py` para consultar **próximos fixtures programados** (`kickoff_ts` en UTC, local y visita normalizados contra `ingesta.catalogo`) además de partidos finalizados.
-  * [ ] Verificar y conectar la lectura de **alineaciones oficiales confirmadas** (~45–60 min antes del pitazo) desde el endpoint de *summary/lineups* de ESPN `chi.1` (o definir conector alternativo en `StatsConnector`).
-  * [ ] Crear un runner CLI (p. ej. `src/features/runner.py`) que:
-    * Actualice partidos finalizados de la temporada en curso y reentrene `DixonColesModel`.
-    * Detecte partidos que entren en ventana `T-24h` (ej. 12h–26h antes del kickoff) y congele su `MatchSnapshot` en `TemporalFeatureStore` si no existe aún.
-    * Detecte partidos en ventana `T-45m` (ej. 15m–75m antes del kickoff) y congele el snapshot final colapsando la incertidumbre con la planilla oficial cuando esté disponible.
-  * [ ] Automatizar el runner vía GitHub Actions (`workflow_dispatch` / `cron-job.org`) persistiendo `processed/snapshots/` y predicciones congeladas en la rama `data-shadow`.
-  * [ ] Agregar pruebas de integración para selección de ventanas temporales e idempotencia (nunca sobrescribir un snapshot ya congelado).
-* **Criterio de terminado:** al menos una fecha completa de Primera División queda registrada automáticamente en `data-shadow` con snapshots inmutables `T-24h` y `T-45m` generados antes de cada `kickoff_ts`.
+  * [x] Extender `src/ingesta/stats.py` para consultar **próximos fixtures programados** (`PartidoProgramado`, `kickoff_ts` en UTC, local y visita normalizados contra `ingesta.catalogo`) además de partidos finalizados.
+  * [x] Verificar y conectar la lectura de **alineaciones oficiales confirmadas** (~45–60 min antes del pitazo) desde el endpoint `summary` (`rosters`) de ESPN `chi.1` (`AlineacionPartido`, `fetch_lineup`).
+  * [x] Crear un runner CLI (`src/features/runner.py`) que:
+    * Actualice partidos finalizados de la temporada en curso (`fecha_utc < ahora_utc`) y reentrene `DixonColesModel` cuando existan snapshots pendientes.
+    * Detecte partidos que entren en ventana `T-24h` (12h–26h antes del kickoff) y congele su `MatchSnapshot` en `TemporalFeatureStore` si no existe aún.
+    * Detecte partidos en ventana `T-45m` (15m–75m antes del kickoff), difiera el corte mientras falte tiempo suficiente y aún no se publique la planilla oficial (`esperar_planilla_hasta_min=35m`), y congele el snapshot final + predicción *append-only* (`processed/predicciones_shadow.jsonl`).
+  * [x] Automatizar el runner vía GitHub Actions (`.github/workflows/freeze-snapshots.yml`, disparado por `workflow_dispatch` / `cron-job.org` y encadenado a `Extract News`) persistiendo `processed/snapshots/` y `processed/predicciones_shadow.jsonl` en la rama `data-shadow`, más atajos `make freeze-snapshots` y `make freeze-snapshots-dry-run`.
+  * [x] Agregar pruebas de integración para selección de ventanas temporales, espera/fallback de planillas, anti-*leakage* e idempotencia (`tests/test_runner.py` y `tests/test_stats.py`).
+* **Criterio de terminado:** al menos una fecha completa de Primera División queda registrada automáticamente en `data-shadow` con snapshots inmutables `T-24h` y `T-45m` generados antes de cada `kickoff_ts` *(pendiente únicamente de verificación en vivo al iniciar el fixture 2027)*.
 
 ---
 
@@ -117,14 +117,14 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 ## ⚡ Guía rápida para retomar en la próxima sesión
 
 ```bash
-# 1. Traer últimos artículos capturados por el cron
-make pull-shadow-rss
+# 1. Traer últimos artículos, eventos y snapshots desde data-shadow
+make pull-shadow-all
 
 # 2. Verificar salud del repo y tests
 make check
 
-# 3. Revisar candidatos relevantes del radar local
-make radar-dry-run
+# 3. Probar el orquestador de snapshots sin escribir en disco
+make freeze-snapshots-dry-run
 ```
 
-> **Siguiente paso recomendado:** comenzar por **Fase 1** (filtro de antigüedad + cursor incremental en `src/noticias/extractor.py` + configuración del proveedor LLM).
+> **Siguiente paso recomendado:** subir Fase 2 a `main` (opcionalmente configurar `cron-job.org` cada 30 min hacia `freeze-snapshots.yml` para precisión en `T-45m`) y avanzar a **Fase 3** (Producto 1: Radar de Inteligencia Deportiva pre-fecha).

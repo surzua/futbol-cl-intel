@@ -11,7 +11,9 @@ from ingesta.stats import (
     RegistroPartido,
     cargar_partidos_csv,
     guardar_partidos_csv,
+    parsear_alineacion_espn,
     parsear_eventos_espn,
+    parsear_fixtures_espn,
 )
 
 
@@ -174,3 +176,134 @@ class TestPersistenciaCSV:
         ph = cargados[0].a_partido_historico()
         assert ph.home_team == "Colo-Colo"
         assert ph.home_xg == 1.92
+
+
+def _payload_summary_espn(*, incluir_titulares: bool = True) -> dict[str, Any]:
+    def _armar_roster(prefijo: str) -> list[dict[str, Any]]:
+        if not incluir_titulares:
+            return []
+        titulares = [
+            {"starter": True, "athlete": {"displayName": f"{prefijo} Titular {i}"}}
+            for i in range(1, 12)
+        ]
+        suplentes = [
+            {"starter": False, "athlete": {"displayName": f"{prefijo} Suplente {i}"}}
+            for i in range(1, 8)
+        ]
+        return titulares + suplentes
+
+    return {
+        "rosters": [
+            {
+                "homeAway": "home",
+                "formation": "4-3-3",
+                "team": {"displayName": "Colo Colo"},
+                "roster": _armar_roster("CC"),
+            },
+            {
+                "homeAway": "away",
+                "formation": "4-4-2",
+                "team": {"displayName": "La U"},
+                "roster": _armar_roster("UCH"),
+            },
+        ]
+    }
+
+
+class TestParserFixturesYLineupsESPN:
+    """Valida parseo de próximos fixtures programados y alineaciones ESPN `summary`."""
+
+    def test_parsea_fixtures_programados_y_excluye_finalizados_y_pospuestos(self) -> None:
+        payload = _payload_espn_ejemplo()
+        payload["events"].append(
+            {
+                "id": "1004",
+                "date": "2025-02-17T22:00Z",
+                "season": {"year": 2025},
+                "competitions": [
+                    {
+                        "status": {"type": {"name": "STATUS_POSTPONED", "state": "pre"}},
+                        "competitors": [
+                            {"homeAway": "home", "team": {"displayName": "Palestino"}},
+                            {"homeAway": "away", "team": {"displayName": "Audax Italiano"}},
+                        ],
+                    }
+                ],
+            }
+        )
+
+        fixtures = parsear_fixtures_espn(payload, estricto_catalogo=True)
+        assert len(fixtures) == 1
+        fx = fixtures[0]
+        assert fx.match_id == "ESPN-CHI1-2025-1002"
+        assert fx.event_id == "1002"
+        assert fx.home_team == "Cobresal"
+        assert fx.away_team == "Everton"
+        assert fx.kickoff_ts == datetime(2025, 2, 16, 18, 0, tzinfo=UTC)
+
+        con_pospuestos = parsear_fixtures_espn(
+            payload,
+            incluir_pospuestos=True,
+            estricto_catalogo=True,
+        )
+        assert len(con_pospuestos) == 2
+
+    def test_parsea_alineacion_confirmada_y_no_publicada(self) -> None:
+        confirmada = parsear_alineacion_espn(
+            _payload_summary_espn(incluir_titulares=True),
+            event_id="9999",
+            estricto_catalogo=True,
+        )
+        assert confirmada.event_id == "9999"
+        assert confirmada.home_team == "Colo-Colo"
+        assert confirmada.away_team == "Universidad de Chile"
+        assert confirmada.formacion_home == "4-3-3"
+        assert confirmada.formacion_away == "4-4-2"
+        assert confirmada.confirmada is True
+        assert len(confirmada.titulares_home) == 11
+        assert len(confirmada.suplentes_home) == 7
+        assert confirmada.planilla_home_o_none == confirmada.titulares_home
+        assert confirmada.planilla_away_o_none == confirmada.titulares_away
+
+        vacia = parsear_alineacion_espn(
+            _payload_summary_espn(incluir_titulares=False),
+            event_id="9999",
+            estricto_catalogo=True,
+        )
+        assert vacia.confirmada is False
+        assert vacia.home_confirmada is False
+        assert vacia.planilla_home_o_none is None
+        assert vacia.planilla_away_o_none is None
+
+    def test_connector_fetch_upcoming_y_lineup_desde_cache(self, tmp_path: Path) -> None:
+        import json
+
+        (tmp_path / "espn_chi1_2025.json").write_text(
+            json.dumps(_payload_espn_ejemplo()),
+            encoding="utf-8",
+        )
+        (tmp_path / "espn_chi1_summary_1002.json").write_text(
+            json.dumps(_payload_summary_espn(incluir_titulares=True)),
+            encoding="utf-8",
+        )
+
+        conector = ESPNChileConnector(cache_dir=tmp_path, estricto_catalogo=True)
+        futuros = conector.fetch_upcoming_fixtures(
+            seasons=[2025],
+            usar_cache=True,
+            ahora_utc=datetime(2025, 2, 16, 12, 0, tzinfo=UTC),
+        )
+        assert len(futuros) == 1
+        assert futuros[0].match_id == "ESPN-CHI1-2025-1002"
+
+        # Si el corte es posterior al kickoff, solo_futuros=True lo excluye
+        pasados = conector.fetch_upcoming_fixtures(
+            seasons=[2025],
+            usar_cache=True,
+            ahora_utc=datetime(2025, 2, 16, 18, 5, tzinfo=UTC),
+        )
+        assert pasados == []
+
+        alineacion = conector.fetch_lineup("1002", usar_cache=True)
+        assert alineacion.confirmada is True
+        assert alineacion.home_team == "Colo-Colo"

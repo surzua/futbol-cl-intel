@@ -1,11 +1,14 @@
-"""Conectores y persistencia de estadísticas históricas para la Primera División de Chile.
+"""Conectores y persistencia de estadísticas históricas, fixtures y alineaciones (Chile).
 
 Implementa:
     - `RegistroPartido`: contrato canónico de partido histórico (con goles, xG opcional
       y cuotas decimales 1X2 opcionales para benchmark sin margen).
-    - `ESPNChileConnector`: descarga temporadas completas de Primera División de Chile
-      desde la API pública de ESPN (`soccer/chi.1`) sin clave de API, con caché local
-      en `data/raw/` y normalización automática contra `ingesta.catalogo`.
+    - `PartidoProgramado`: fixture futuro/programado con `kickoff_ts` UTC y clubes
+      normalizados contra `ingesta.catalogo`.
+    - `AlineacionPartido`: planilla titular y suplentes extraída desde ESPN `summary`.
+    - `ESPNChileConnector`: descarga temporadas completas, próximos fixtures y
+      alineaciones de Primera División de Chile desde la API pública de ESPN
+      (`soccer/chi.1`) sin clave de API, con caché local en `data/raw/`.
     - Utilidades CSV (`guardar_partidos_csv` / `cargar_partidos_csv`) para ingesta
       reproducible o enriquecimiento externo con cuotas y xG.
 """
@@ -13,6 +16,7 @@ Implementa:
 import csv
 import gzip
 import json
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -26,10 +30,16 @@ from modelo.dixon_coles import PartidoHistorico
 ESPN_CHI1_SCOREBOARD_URL: str = (
     "https://site.api.espn.com/apis/site/v2/sports/soccer/chi.1/scoreboard"
 )
+ESPN_CHI1_SUMMARY_URL: str = "https://site.api.espn.com/apis/site/v2/sports/soccer/chi.1/summary"
 _USER_AGENT: str = "futbol-cl-intel/0.1 (+https://github.com/surzua/futbol-cl-intel)"
 _ESTADOS_FINALIZADOS: frozenset[str] = frozenset(
     {"STATUS_FULL_TIME", "STATUS_FINAL", "STATUS_FINAL_AET", "STATUS_FINAL_PEN"}
 )
+_ESTADOS_PROGRAMADOS: frozenset[str] = frozenset({"STATUS_SCHEDULED"})
+_ESTADOS_NO_DISPUTADOS: frozenset[str] = frozenset(
+    {"STATUS_POSTPONED", "STATUS_CANCELED", "STATUS_CANCELLED", "STATUS_ABANDONED"}
+)
+MIN_TITULARES_PLANILLA_CONFIRMADA: int = 11
 _CSV_COLUMNS: tuple[str, ...] = (
     "match_id",
     "season",
@@ -57,6 +67,135 @@ class StatsConnector(Protocol):
     def fetch_player_stats(self, season: int) -> list[dict[str, Any]]:
         """Retorna métricas por 90 minutos de jugadores de una temporada."""
         ...
+
+
+class ShadowDataConnector(Protocol):
+    """Contrato de ingesta para el runner de *shadow mode* (histórico, fixtures y planillas)."""
+
+    def fetch_multi_season_records(
+        self,
+        seasons: Sequence[int],
+        *,
+        usar_cache: bool = True,
+        solo_finalizados: bool = True,
+    ) -> list["RegistroPartido"]:
+        """Retorna registros históricos normalizados para múltiples temporadas."""
+        ...
+
+    def fetch_upcoming_fixtures(
+        self,
+        *,
+        seasons: Sequence[int] | None = None,
+        usar_cache: bool = False,
+        ahora_utc: datetime | None = None,
+        solo_futuros: bool = True,
+    ) -> list["PartidoProgramado"]:
+        """Retorna partidos programados con `kickoff_ts` en UTC."""
+        ...
+
+    def fetch_lineup(self, event_id: str, *, usar_cache: bool = False) -> "AlineacionPartido":
+        """Retorna la alineación oficial (si ya está publicada) para un `event_id`."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class PartidoProgramado:
+    """Fixture programado de Primera División normalizado para el orquestador *shadow mode*."""
+
+    match_id: str
+    event_id: str
+    season: int
+    kickoff_ts: datetime
+    home_team: str
+    away_team: str
+    estado: str = "STATUS_SCHEDULED"
+    estadio: str | None = None
+    cuotas_1x2: tuple[float, float, float] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.match_id.strip():
+            raise ValueError("match_id debe ser una cadena no vacía.")
+        if not self.event_id.strip():
+            raise ValueError("event_id debe ser una cadena no vacía.")
+        if self.kickoff_ts.tzinfo is None or self.kickoff_ts.utcoffset() is None:
+            raise ValueError("kickoff_ts debe incluir zona horaria (UTC estricto).")
+        object.__setattr__(self, "kickoff_ts", self.kickoff_ts.astimezone(UTC))
+        if self.home_team == self.away_team:
+            raise ValueError(f"Un equipo no puede jugar contra sí mismo: {self.home_team!r}.")
+
+    def a_dict(self) -> dict[str, Any]:
+        """Serializa el fixture programado a un diccionario compatible con JSON."""
+        o_h, o_d, o_a = self.cuotas_1x2 if self.cuotas_1x2 is not None else (None, None, None)
+        return {
+            "match_id": self.match_id,
+            "event_id": self.event_id,
+            "season": self.season,
+            "kickoff_ts": self.kickoff_ts.astimezone(UTC).isoformat(),
+            "home_team": self.home_team,
+            "away_team": self.away_team,
+            "estado": self.estado,
+            "estadio": self.estadio,
+            "odds_h": o_h,
+            "odds_d": o_d,
+            "odds_a": o_a,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AlineacionPartido:
+    """Planilla titular y banca extraída desde ESPN `summary` para un partido."""
+
+    event_id: str
+    home_team: str | None = None
+    away_team: str | None = None
+    titulares_home: tuple[str, ...] = ()
+    titulares_away: tuple[str, ...] = ()
+    suplentes_home: tuple[str, ...] = ()
+    suplentes_away: tuple[str, ...] = ()
+    formacion_home: str | None = None
+    formacion_away: str | None = None
+
+    @property
+    def home_confirmada(self) -> bool:
+        """True si la planilla titular local tiene al menos 11 futbolistas."""
+        return len(self.titulares_home) >= MIN_TITULARES_PLANILLA_CONFIRMADA
+
+    @property
+    def away_confirmada(self) -> bool:
+        """True si la planilla titular visitante tiene al menos 11 futbolistas."""
+        return len(self.titulares_away) >= MIN_TITULARES_PLANILLA_CONFIRMADA
+
+    @property
+    def confirmada(self) -> bool:
+        """True si ambos equipos tienen XI titular completo confirmado."""
+        return self.home_confirmada and self.away_confirmada
+
+    @property
+    def planilla_home_o_none(self) -> tuple[str, ...] | None:
+        """Retorna el XI local si está confirmado; `None` en caso contrario."""
+        return self.titulares_home if self.home_confirmada else None
+
+    @property
+    def planilla_away_o_none(self) -> tuple[str, ...] | None:
+        """Retorna el XI visitante si está confirmado; `None` en caso contrario."""
+        return self.titulares_away if self.away_confirmada else None
+
+    def a_dict(self) -> dict[str, Any]:
+        """Serializa la alineación a un diccionario plano compatible con JSON."""
+        return {
+            "event_id": self.event_id,
+            "home_team": self.home_team,
+            "away_team": self.away_team,
+            "confirmada": self.confirmada,
+            "home_confirmada": self.home_confirmada,
+            "away_confirmada": self.away_confirmada,
+            "formacion_home": self.formacion_home,
+            "formacion_away": self.formacion_away,
+            "titulares_home": list(self.titulares_home),
+            "titulares_away": list(self.titulares_away),
+            "suplentes_home": list(self.suplentes_home),
+            "suplentes_away": list(self.suplentes_away),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,8 +387,193 @@ def parsear_eventos_espn(
     return registros
 
 
+def parsear_fixtures_espn(
+    payload: Mapping[str, Any],
+    *,
+    season_filtro: int | None = None,
+    solo_programados: bool = True,
+    incluir_pospuestos: bool = False,
+    normalizar_equipos: bool = True,
+    estricto_catalogo: bool = False,
+) -> list[PartidoProgramado]:
+    """Parsea el JSON del scoreboard de ESPN (`soccer/chi.1`) a `list[PartidoProgramado]`.
+
+    A diferencia de `parsear_eventos_espn`, no exige marcador y selecciona partidos
+    programados (`STATUS_SCHEDULED` / estado `pre`) para alimentar el orquestador
+    de snapshots `T-24h` y `T-45m`.
+    """
+    eventos = payload.get("events", [])
+    if not isinstance(eventos, list):
+        return []
+
+    fixtures: list[PartidoProgramado] = []
+    vistos: set[str] = set()
+
+    for ev in eventos:
+        if not isinstance(ev, Mapping):
+            continue
+        competitions = ev.get("competitions") or []
+        if not competitions:
+            continue
+        comp = competitions[0]
+
+        status_type = comp.get("status", {}).get("type", {})
+        estado = str(status_type.get("name", "")).strip()
+        state = str(status_type.get("state", "")).strip().lower()
+        completed = bool(status_type.get("completed", False))
+
+        if completed or estado in _ESTADOS_FINALIZADOS:
+            continue
+        if not incluir_pospuestos and estado in _ESTADOS_NO_DISPUTADOS:
+            continue
+        if solo_programados and estado not in _ESTADOS_PROGRAMADOS and state != "pre":
+            continue
+
+        raw_date = ev.get("date")
+        if not raw_date:
+            continue
+        kickoff_ts = _parsear_fecha_espn(str(raw_date))
+        season = int(ev.get("season", {}).get("year", kickoff_ts.year))
+        if season_filtro is not None and season != season_filtro:
+            continue
+
+        competitors = comp.get("competitors") or []
+        home_data = next((c for c in competitors if c.get("homeAway") == "home"), None)
+        away_data = next((c for c in competitors if c.get("homeAway") == "away"), None)
+        if home_data is None or away_data is None:
+            continue
+
+        home_raw = str(home_data.get("team", {}).get("displayName", "")).strip()
+        away_raw = str(away_data.get("team", {}).get("displayName", "")).strip()
+        if not home_raw or not away_raw:
+            continue
+
+        if normalizar_equipos:
+            home_team = _normalizar_nombre_seguro(home_raw, estricto=estricto_catalogo)
+            away_team = _normalizar_nombre_seguro(away_raw, estricto=estricto_catalogo)
+        else:
+            home_team = home_raw
+            away_team = away_raw
+
+        ev_id = str(ev["id"]).strip()
+        match_id = f"ESPN-CHI1-{season}-{ev_id}"
+        if match_id in vistos:
+            continue
+        vistos.add(match_id)
+
+        venue_name = comp.get("venue", {}).get("fullName")
+        fixtures.append(
+            PartidoProgramado(
+                match_id=match_id,
+                event_id=ev_id,
+                season=season,
+                kickoff_ts=kickoff_ts,
+                home_team=home_team,
+                away_team=away_team,
+                estado=estado or "STATUS_SCHEDULED",
+                estadio=str(venue_name).strip() if venue_name else None,
+                cuotas_1x2=_extraer_cuotas_espn(comp),
+            )
+        )
+
+    fixtures.sort(key=lambda f: (f.kickoff_ts, f.match_id))
+    return fixtures
+
+
+def _extraer_nombre_jugador_espn(entry: Mapping[str, Any]) -> str | None:
+    athlete = entry.get("athlete")
+    if not isinstance(athlete, Mapping):
+        return None
+    for campo in ("displayName", "fullName", "shortName"):
+        valor = athlete.get(campo)
+        if isinstance(valor, str) and valor.strip():
+            return valor.strip()
+    return None
+
+
+def parsear_alineacion_espn(
+    payload: Mapping[str, Any],
+    *,
+    event_id: str,
+    normalizar_equipos: bool = True,
+    estricto_catalogo: bool = False,
+) -> AlineacionPartido:
+    """Extrae planillas titulares y suplentes desde el JSON `summary` de ESPN `soccer/chi.1`."""
+    rosters = payload.get("rosters")
+    if not isinstance(rosters, list):
+        return AlineacionPartido(event_id=str(event_id).strip())
+
+    home_team: str | None = None
+    away_team: str | None = None
+    titulares_home: list[str] = []
+    titulares_away: list[str] = []
+    suplentes_home: list[str] = []
+    suplentes_away: list[str] = []
+    formacion_home: str | None = None
+    formacion_away: str | None = None
+
+    for bloque in rosters:
+        if not isinstance(bloque, Mapping):
+            continue
+        lado = str(bloque.get("homeAway", "")).strip().lower()
+        if lado not in {"home", "away"}:
+            continue
+
+        raw_team = str(bloque.get("team", {}).get("displayName", "")).strip()
+        nombre_team: str | None = None
+        if raw_team:
+            nombre_team = (
+                _normalizar_nombre_seguro(raw_team, estricto=estricto_catalogo)
+                if normalizar_equipos
+                else raw_team
+            )
+
+        raw_form = bloque.get("formation")
+        formacion = (
+            str(raw_form).strip() if isinstance(raw_form, str) and raw_form.strip() else None
+        )
+
+        titulares: list[str] = []
+        suplentes: list[str] = []
+        vistos: set[str] = set()
+        for entry in bloque.get("roster") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            nombre = _extraer_nombre_jugador_espn(entry)
+            if not nombre or nombre in vistos:
+                continue
+            vistos.add(nombre)
+            if bool(entry.get("starter")):
+                titulares.append(nombre)
+            else:
+                suplentes.append(nombre)
+
+        if lado == "home":
+            home_team = nombre_team
+            formacion_home = formacion
+            titulares_home = titulares
+            suplentes_home = suplentes
+        else:
+            away_team = nombre_team
+            formacion_away = formacion
+            titulares_away = titulares
+            suplentes_away = suplentes
+
+    return AlineacionPartido(
+        event_id=str(event_id).strip(),
+        home_team=home_team,
+        away_team=away_team,
+        titulares_home=tuple(titulares_home),
+        titulares_away=tuple(titulares_away),
+        suplentes_home=tuple(suplentes_home),
+        suplentes_away=tuple(suplentes_away),
+        formacion_home=formacion_home,
+        formacion_away=formacion_away,
+    )
+
+
 class ESPNChileConnector:
-    """Conector gratuito a ESPN (`soccer/chi.1`) para resultados históricos de Primera División."""
+    """Conector gratuito a ESPN (`soccer/chi.1`) para resultados, fixtures y alineaciones."""
 
     def __init__(
         self,
@@ -267,12 +591,12 @@ class ESPNChileConnector:
             return None
         return self.cache_dir / f"espn_chi1_{year}.json"
 
-    def _descargar_payload_anio(self, year: int, *, usar_cache: bool = True) -> dict[str, Any]:
-        ruta = self._ruta_cache(year)
-        if usar_cache and ruta is not None and ruta.exists():
-            return json.loads(ruta.read_text(encoding="utf-8"))
+    def _ruta_cache_summary(self, event_id: str) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        return self.cache_dir / f"espn_chi1_summary_{event_id.strip()}.json"
 
-        url = f"{ESPN_CHI1_SCOREBOARD_URL}?dates={year}&limit=500"
+    def _descargar_json(self, url: str) -> dict[str, Any]:
         req = urllib.request.Request(
             url,
             headers={
@@ -286,11 +610,109 @@ class ESPNChileConnector:
             if resp.headers.get("Content-Encoding") == "gzip":
                 raw = gzip.decompress(raw)
         payload: dict[str, Any] = json.loads(raw.decode("utf-8"))
+        return payload
+
+    def _descargar_payload_anio(self, year: int, *, usar_cache: bool = True) -> dict[str, Any]:
+        ruta = self._ruta_cache(year)
+        if usar_cache and ruta is not None and ruta.exists():
+            return json.loads(ruta.read_text(encoding="utf-8"))
+
+        url = f"{ESPN_CHI1_SCOREBOARD_URL}?dates={year}&limit=500"
+        payload = self._descargar_json(url)
 
         if ruta is not None:
             ruta.parent.mkdir(parents=True, exist_ok=True)
             ruta.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         return payload
+
+    def _descargar_payload_summary(
+        self,
+        event_id: str,
+        *,
+        usar_cache: bool = False,
+    ) -> dict[str, Any]:
+        limpio = event_id.strip()
+        if not limpio:
+            raise ValueError("event_id debe ser una cadena no vacía.")
+        ruta = self._ruta_cache_summary(limpio)
+        if usar_cache and ruta is not None and ruta.exists():
+            return json.loads(ruta.read_text(encoding="utf-8"))
+
+        query = urllib.parse.urlencode({"event": limpio})
+        url = f"{ESPN_CHI1_SUMMARY_URL}?{query}"
+        payload = self._descargar_json(url)
+
+        if ruta is not None:
+            ruta.parent.mkdir(parents=True, exist_ok=True)
+            ruta.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return payload
+
+    def fetch_upcoming_fixtures(
+        self,
+        *,
+        seasons: Sequence[int] | None = None,
+        usar_cache: bool = False,
+        ahora_utc: datetime | None = None,
+        solo_futuros: bool = True,
+        incluir_pospuestos: bool = False,
+    ) -> list[PartidoProgramado]:
+        """Obtiene próximos partidos programados de Primera División de Chile.
+
+        Si `seasons` es `None`, consulta la temporada actual (y la siguiente si estamos
+        en diciembre) junto al scoreboard activo de ESPN para no perder partidos en
+        transiciones de año calendario.
+        """
+        ref_utc = (ahora_utc or datetime.now(UTC)).astimezone(UTC)
+        anios: list[int]
+        if seasons is not None:
+            anios = sorted({int(s) for s in seasons})
+        else:
+            anios = [ref_utc.year]
+            if ref_utc.month == 12:
+                anios.append(ref_utc.year + 1)
+
+        acumulados: dict[str, PartidoProgramado] = {}
+        for anio in anios:
+            payload = self._descargar_payload_anio(anio, usar_cache=usar_cache)
+            for fx in parsear_fixtures_espn(
+                payload,
+                season_filtro=None,
+                solo_programados=True,
+                incluir_pospuestos=incluir_pospuestos,
+                normalizar_equipos=True,
+                estricto_catalogo=self.estricto_catalogo,
+            ):
+                if solo_futuros and fx.kickoff_ts <= ref_utc:
+                    continue
+                acumulados[fx.match_id] = fx
+
+        # Cuando no se fuerza caché ni temporadas específicas, consultar también el scoreboard
+        # por defecto (captura fechas inmediatas incluso antes de indexar el parámetro `dates`).
+        if seasons is None and not usar_cache:
+            payload_activo = self._descargar_json(ESPN_CHI1_SCOREBOARD_URL)
+            for fx in parsear_fixtures_espn(
+                payload_activo,
+                season_filtro=None,
+                solo_programados=True,
+                incluir_pospuestos=incluir_pospuestos,
+                normalizar_equipos=True,
+                estricto_catalogo=self.estricto_catalogo,
+            ):
+                if solo_futuros and fx.kickoff_ts <= ref_utc:
+                    continue
+                acumulados[fx.match_id] = fx
+
+        return sorted(acumulados.values(), key=lambda f: (f.kickoff_ts, f.match_id))
+
+    def fetch_lineup(self, event_id: str, *, usar_cache: bool = False) -> AlineacionPartido:
+        """Consulta el endpoint `summary` de ESPN `chi.1` y extrae las alineaciones."""
+        payload = self._descargar_payload_summary(event_id, usar_cache=usar_cache)
+        return parsear_alineacion_espn(
+            payload,
+            event_id=event_id,
+            normalizar_equipos=True,
+            estricto_catalogo=self.estricto_catalogo,
+        )
 
     def fetch_season_records(
         self,

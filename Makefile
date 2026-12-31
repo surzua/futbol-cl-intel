@@ -1,4 +1,4 @@
-.PHONY: sync test lint format check benchmark capture-rss pull-shadow-rss pull-shadow-all radar-dry-run extract-news clean
+.PHONY: sync test lint format check benchmark capture-rss pull-shadow-rss pull-shadow-all radar-dry-run extract-news freeze-snapshots freeze-snapshots-dry-run clean
 
 sync:
 	uv sync
@@ -28,15 +28,23 @@ pull-shadow-rss:
 	git show origin/data-shadow:rss/noticias_raw.jsonl > data/raw/rss/noticias_raw.jsonl
 
 pull-shadow-all: pull-shadow-rss
-	mkdir -p data/interim
+	mkdir -p data/interim data/processed/snapshots
 	git show origin/data-shadow:interim/eventos_deduplicados.jsonl > data/interim/eventos_deduplicados.jsonl 2>/dev/null || rm -f data/interim/eventos_deduplicados.jsonl
 	git show origin/data-shadow:interim/extractor_state.json > data/interim/extractor_state.json 2>/dev/null || rm -f data/interim/extractor_state.json
+	git show origin/data-shadow:processed/predicciones_shadow.jsonl > data/processed/predicciones_shadow.jsonl 2>/dev/null || rm -f data/processed/predicciones_shadow.jsonl
+	git archive origin/data-shadow processed/snapshots 2>/dev/null | tar -x -C data 2>/dev/null || true
 
 radar-dry-run:
 	uv run python -m noticias.extractor --dry-run
 
 extract-news:
 	uv run python -m noticias.extractor
+
+freeze-snapshots-dry-run:
+	uv run python -m features.runner --dry-run
+
+freeze-snapshots:
+	uv run python -m features.runner
 
 clean:
 	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage

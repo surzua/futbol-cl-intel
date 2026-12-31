@@ -1,0 +1,137 @@
+name: Freeze Snapshots (Shadow Mode)
+
+on:
+  workflow_run:
+    workflows: ["Extract News (LLM Shadow Mode)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Simular el ciclo sin escribir snapshots ni commitear en data-shadow"
+        type: boolean
+        required: false
+        default: false
+      always_train:
+        description: "Entrenar Dixon-Coles incluso sin partidos en ventana activa (diagnóstico)"
+        type: boolean
+        required: false
+        default: false
+      wait_lineup_until_minutes:
+        description: "Diferir T-45m sin planilla mientras falten más de N minutos al kickoff"
+        required: false
+        default: "35"
+      now_utc:
+        description: "Timestamp ISO-8601 UTC opcional (vacío = hora actual UTC)"
+        required: false
+        default: ""
+      timeout:
+        description: "Timeout HTTP en segundos para consultas a ESPN"
+        required: false
+        default: "20"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: data-shadow-write
+  cancel-in-progress: false
+
+jobs:
+  freeze:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout código (main)
+        uses: actions/checkout@v4
+
+      - name: Instalar uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sincronizar dependencias
+        run: uv sync --locked
+
+      - name: Cachear payloads históricos ESPN
+        uses: actions/cache@v4
+        with:
+          path: data/raw/espn
+          key: espn-chi1-raw-${{ runner.os }}
+
+      - name: Preparar rama data-shadow
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p shadow_data
+          git -C shadow_data init
+          git -C shadow_data config user.name "github-actions[bot]"
+          git -C shadow_data config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C shadow_data remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git -C shadow_data ls-remote --exit-code --heads origin data-shadow >/dev/null 2>&1; then
+            git -C shadow_data fetch --depth 1 origin data-shadow
+            git -C shadow_data checkout -B data-shadow FETCH_HEAD
+          else
+            git -C shadow_data checkout --orphan data-shadow
+            printf '# Shadow-mode data archive\n\nRama append-only generada automáticamente por los workflows de shadow mode.\n' > shadow_data/README.md
+          fi
+
+      - name: Ejecutar orquestador de snapshots T-24h / T-45m
+        id: run_freeze
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+          INPUT_ALWAYS_TRAIN: ${{ inputs.always_train || false }}
+          INPUT_WAIT_LINEUP: ${{ inputs.wait_lineup_until_minutes || '35' }}
+          INPUT_NOW_UTC: ${{ inputs.now_utc || '' }}
+          INPUT_TIMEOUT: ${{ inputs.timeout || '20' }}
+        run: |
+          set -o pipefail
+          EXTRA_ARGS=()
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            EXTRA_ARGS+=(--dry-run)
+          fi
+          if [ "$INPUT_ALWAYS_TRAIN" = "true" ]; then
+            EXTRA_ARGS+=(--always-train)
+          fi
+          if [ -n "$INPUT_NOW_UTC" ]; then
+            EXTRA_ARGS+=(--now "$INPUT_NOW_UTC")
+          fi
+
+          uv run python -m features.runner \
+            --snapshots-dir shadow_data/processed/snapshots \
+            --predictions-out shadow_data/processed/predicciones_shadow.jsonl \
+            --events-input shadow_data/interim/eventos_deduplicados.jsonl \
+            --cache-dir data/raw/espn \
+            --wait-lineup-until-minutes "$INPUT_WAIT_LINEUP" \
+            --timeout "$INPUT_TIMEOUT" \
+            "${EXTRA_ARGS[@]}" | tee freeze_summary.txt
+
+          {
+            echo "## Congelamiento de Snapshots Shadow Mode ($(date -u +'%Y-%m-%d %H:%M:%S UTC'))"
+            if [ "$INPUT_DRY_RUN" = "true" ]; then
+              echo "> Modo \`dry-run\` (sin escritura en \`data-shadow\`)."
+            fi
+            echo '```text'
+            cat freeze_summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_push=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Persistir snapshots y predicciones en rama data-shadow
+        if: steps.run_freeze.outputs.should_push == 'true'
+        run: |
+          if [ -z "$(git -C shadow_data status --porcelain)" ]; then
+            echo "Sin snapshots nuevos; no se crea commit."
+            exit 0
+          fi
+          TOTAL_SNAPS=$(find shadow_data/processed/snapshots -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ')
+          TS_UTC=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          git -C shadow_data add -A
+          git -C shadow_data commit -m "chore(shadow): freeze snapshots ${TS_UTC} (total=${TOTAL_SNAPS})"
+          git -C shadow_data push -u origin data-shadow

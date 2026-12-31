@@ -86,7 +86,8 @@ futbol-cl-intel/
 ├── .github/workflows/
 │   ├── ci.yml                  # CI: ruff lint/format + pytest con uv
 │   ├── capture-rss.yml         # Captura RSS append-only hacia rama data-shadow
-│   └── extract-news.yml        # Extracción LLM incremental encadenada a capture-rss
+│   ├── extract-news.yml        # Extracción LLM incremental encadenada a capture-rss
+│   └── freeze-snapshots.yml    # Congelamiento automático de snapshots T-24h / T-45m
 ├── docs/
 │   ├── IDEA_PROYECTO.md        # Fuente de verdad de arquitectura y matemática
 │   └── ROADMAP.md              # Plan operativo por fases y sesiones de trabajo
@@ -99,7 +100,7 @@ futbol-cl-intel/
 ├── src/
 │   ├── ingesta/
 │   │   ├── catalogo.py         # 26 clubes chilenos, alias, altitud y superficie
-│   │   ├── stats.py            # Conector ESPN chi.1 + utilidades CSV
+│   │   ├── stats.py            # Conector ESPN chi.1 (histórico, fixtures, planillas) + CSV
 │   │   └── rss.py              # Colector RSS multi-fuente + JSONL append-only
 │   ├── noticias/
 │   │   ├── schemas.py          # Contratos Pydantic NewsEvent y taxonomía discreta
@@ -109,7 +110,8 @@ futbol-cl-intel/
 │   │   ├── schemas.py          # Contrato MatchSnapshot y horizontes T-24h / T-45m
 │   │   ├── delta_xi.py         # Cálculo de δ_XI (probabilístico y planilla oficial)
 │   │   ├── store.py            # TemporalFeatureStore inmutable anti-leakage
-│   │   └── shadow_mode.py      # Orquestador end-to-end de snapshots pre-partido
+│   │   ├── shadow_mode.py      # Orquestador end-to-end de snapshots pre-partido
+│   │   └── runner.py           # CLI automático de ventanas T-24h / T-45m + JSONL shadow
 │   ├── modelo/
 │   │   ├── dixon_coles.py      # Modelo baseline Dixon-Coles MLE + factores CL
 │   │   └── ajuste.py           # Ajuste log-lineal tanh + matriz Poisson bivariada
@@ -117,7 +119,7 @@ futbol-cl-intel/
 │       ├── metricas.py         # Log-Loss, Brier, RPS y devig 1X2 (potencia/prop.)
 │       ├── validacion.py       # Validación walk-forward cronológica y ablación base
 │       └── calibracion.py      # Calibración regularizada L2 (α_XI, τ) y ablación multimodal
-├── tests/                      # 13 módulos de pruebas unitarias e integración
+├── tests/                      # 14 módulos de pruebas unitarias e integración
 ├── Makefile                    # Atajos de desarrollo, benchmark y captura RSS
 ├── pyproject.toml              # Dependencias y configuración (uv, pytest, ruff)
 └── .env.example                # Plantilla de credenciales locales
@@ -149,9 +151,11 @@ make check
 | `make benchmark` | Corre validación *walk-forward* y ablación baseline (2022–2026) |
 | `make capture-rss` | Captura local *append-only* de los 6 feeds RSS chilenos |
 | `make pull-shadow-rss` | Sincroniza `data/raw/rss/noticias_raw.jsonl` desde `origin/data-shadow` |
-| `make pull-shadow-all` | Sincroniza RSS crudos, `eventos_deduplicados.jsonl` y cursor desde `origin/data-shadow` |
+| `make pull-shadow-all` | Sincroniza RSS, eventos deduplicados, cursor y snapshots/predicciones desde `origin/data-shadow` |
 | `make radar-dry-run` | Ejecuta el pre-filtro local y cursor en modo lectura sin consumir tokens LLM |
 | `make extract-news` | Ejecuta la extracción LLM incremental sobre artículos pendientes |
+| `make freeze-snapshots-dry-run` | Simula el orquestador de snapshots `T-24h` / `T-45m` sin escribir en disco |
+| `make freeze-snapshots` | Ejecuta el orquestador y congela snapshots inmutables + predicciones *shadow* |
 | `make clean` | Limpia cachés temporales de `pytest` y `ruff` |
 
 ### Configuración de entorno (opcional para extracción LLM)
@@ -213,7 +217,7 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 | --- | --- | --- |
 | **Captura RSS automatizada** | Cron vía `cron-job.org` → GitHub Actions (`capture-rss.yml`) → rama huérfana `data-shadow` | ✅ En operación |
 | **Extracción LLM incremental** | Workflow encadenado (`extract-news.yml`) con cursor `extractor_state.json`, pre-filtro afinado y cadena fallback multi-proveedor (`groq` → `gemini` → `openrouter` → `nvidia`) | ✅ En operación |
-| **Orquestación de fixtures y cortes** | Runner de calendario (`chi.1`) para congelar automáticamente snapshots `T-24h` y `T-45m` (con planillas oficiales) | ⏳ Pendiente |
+| **Orquestación de fixtures y cortes** | Runner CLI (`features.runner`) + workflow (`freeze-snapshots.yml`) para congelar automáticamente snapshots `T-24h` y `T-45m` con planillas ESPN `summary` | ✅ Implementado (listo para fecha 2027) |
 | **Datos de jugadores (`δ_XI`) y xG** | Conector de métricas individuales por 90 min (`PerfilJugadorXI`) y xG/xGA por partido | ⏳ Pendiente |
 | **Cuotas de cierre 1X2** | Registro automatizado de cuotas de cierre para benchmark contra probabilidades *devig* reales | ⏳ Pendiente |
 | **Radar de inteligencia (Producto 1)** | Boletín/dashboard pre-fecha con alertas confirmadas (`c_e = 1`), bajas y comparativa base vs. ajustada | ⏳ Pendiente |
