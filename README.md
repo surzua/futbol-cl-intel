@@ -156,12 +156,12 @@ make check
 
 ### Configuración de entorno (opcional para extracción LLM)
 
-Copia `.env.example` a `.env` para habilitar la extracción estructurada con LLM (soporta proveedores compatibles con OpenAI y Gemini):
+Copia `.env.example` a `.env` para habilitar la extracción estructurada con **cadena automática de fallback** entre proveedores gratuitos o comerciales (`gemini` → `groq` → `cerebras` → `openrouter` → `mistral` → `github` → `openai`):
 
 ```bash
 cp .env.example .env
-# Completar LLM_PROVIDER, LLM_API_KEY y LLM_MODEL
-uv run python -m noticias.extractor
+# Completa una o más API keys (ej. GEMINI_API_KEY, GROQ_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY)
+make extract-news
 ```
 
 ### Ejemplo mínimo de uso en Python

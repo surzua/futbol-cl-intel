@@ -10,9 +10,10 @@ Diseñado bajo los principios de `docs/IDEA_PROYECTO.md`:
       `item_id` ya evaluados para no pagar dos veces por el mismo artículo, y fusiona eventos
       nuevos con `eventos_deduplicados.jsonl` para habilitar confirmación multi-fuente
       (`c_e = 1`) entre corridas sucesivas.
-    - **Agnóstico de proveedor LLM**: soporta OpenAI-compatible y Gemini mediante `LLMClient`
-      usando biblioteca estándar (`urllib.request`), más inyección directa de clientes para
-      tests 100% deterministas y offline.
+    - **Cadena de fallback multi-proveedor (`FallbackLLMClient`)**: soporta múltiples
+      proveedores gratuitos o de bajo costo (`gemini`, `groq`, `cerebras`, `openrouter`,
+      `mistral`, `github`, `openai`) usando solo biblioteca estándar (`urllib.request`),
+      rotando automáticamente ante límites `429`/errores transitorios con *circuit breaker*.
     - **Timestamps y fuentes anclados al artículo original**: el LLM nunca puede inventar
       fechas ni múltiples fuentes; la confirmación (`c_e = 1`) emerge en `deduplicador.py`.
 """
@@ -21,7 +22,9 @@ import argparse
 import json
 import os
 import re
+import time
 import unicodedata
+import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Sequence
@@ -38,6 +41,93 @@ from noticias.deduplicador import VENTANA_HORAS_DEFAULT, deduplicar_eventos
 from noticias.schemas import CategoriaEvento, NewsEvent
 
 MAX_ANTIGUEDAD_DIAS_DEFAULT: float = 14.0
+MAX_RESUMEN_PROMPT_CHARS: int = 1500
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigProveedorLLM:
+    """Metadatos de conexión por defecto para proveedores LLM (free tier y comerciales)."""
+
+    nombre: str
+    tipo: str  # "gemini" | "openai_compatible"
+    env_api_key: str
+    env_model: str
+    modelo_default: str
+    base_url: str = ""
+    extra_headers: tuple[tuple[str, str], ...] = ()
+
+
+PROVEEDORES_LLM_CATALOGO: dict[str, ConfigProveedorLLM] = {
+    "gemini": ConfigProveedorLLM(
+        nombre="gemini",
+        tipo="gemini",
+        env_api_key="GEMINI_API_KEY",
+        env_model="GEMINI_MODEL",
+        modelo_default="gemini-2.5-flash",
+    ),
+    "groq": ConfigProveedorLLM(
+        nombre="groq",
+        tipo="openai_compatible",
+        env_api_key="GROQ_API_KEY",
+        env_model="GROQ_MODEL",
+        modelo_default="llama-3.3-70b-versatile",
+        base_url="https://api.groq.com/openai/v1",
+    ),
+    "cerebras": ConfigProveedorLLM(
+        nombre="cerebras",
+        tipo="openai_compatible",
+        env_api_key="CEREBRAS_API_KEY",
+        env_model="CEREBRAS_MODEL",
+        modelo_default="llama-3.3-70b",
+        base_url="https://api.cerebras.ai/v1",
+    ),
+    "openrouter": ConfigProveedorLLM(
+        nombre="openrouter",
+        tipo="openai_compatible",
+        env_api_key="OPENROUTER_API_KEY",
+        env_model="OPENROUTER_MODEL",
+        modelo_default="meta-llama/llama-3.3-70b-instruct:free",
+        base_url="https://openrouter.ai/api/v1",
+        extra_headers=(
+            ("HTTP-Referer", "https://github.com/surzua/futbol-cl-intel"),
+            ("X-Title", "futbol-cl-intel"),
+        ),
+    ),
+    "mistral": ConfigProveedorLLM(
+        nombre="mistral",
+        tipo="openai_compatible",
+        env_api_key="MISTRAL_API_KEY",
+        env_model="MISTRAL_MODEL",
+        modelo_default="mistral-small-latest",
+        base_url="https://api.mistral.ai/v1",
+    ),
+    "github": ConfigProveedorLLM(
+        nombre="github",
+        tipo="openai_compatible",
+        env_api_key="GITHUB_MODELS_TOKEN",
+        env_model="GITHUB_MODELS_MODEL",
+        modelo_default="gpt-4o-mini",
+        base_url="https://models.inference.ai.azure.com",
+    ),
+    "openai": ConfigProveedorLLM(
+        nombre="openai",
+        tipo="openai_compatible",
+        env_api_key="OPENAI_API_KEY",
+        env_model="OPENAI_MODEL",
+        modelo_default="gpt-4o-mini",
+        base_url="https://api.openai.com/v1",
+    ),
+}
+
+ORDEN_FALLBACK_DEFAULT: tuple[str, ...] = (
+    "gemini",
+    "groq",
+    "cerebras",
+    "openrouter",
+    "mistral",
+    "github",
+    "openai",
+)
 
 _BLOQUE_JSON_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
@@ -214,6 +304,7 @@ class ResultadoExtraccionIncremental:
     pendientes_por_limite: int
     errores_por_item: dict[str, str]
     eventos: tuple[NewsEvent, ...]
+    uso_por_proveedor: dict[str, int] = field(default_factory=dict)
 
 
 def _normalizar_para_prefiltro(texto: str) -> str:
@@ -309,7 +400,19 @@ def filtrar_articulos_relevantes(
     ]
 
 
-def construir_prompt_extraccion(articulo: RawNewsItem) -> tuple[str, str]:
+def _recortar_resumen(texto: str, max_chars: int) -> str:
+    """Recorta cuerpos extensos (ej. RSS de cuerpo completo) preservando el lead periodístico."""
+    if max_chars <= 0 or len(texto) <= max_chars:
+        return texto
+    recorte = texto[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:")
+    return f"{recorte}..."
+
+
+def construir_prompt_extraccion(
+    articulo: RawNewsItem,
+    *,
+    max_resumen_chars: int = MAX_RESUMEN_PROMPT_CHARS,
+) -> tuple[str, str]:
     """Construye `(system_prompt, user_prompt)` estrictos para extracción a `NewsEvent`."""
     system_prompt = (
         "Eres un analista de datos deportivos especializado en la Primera División de Chile.\n"
@@ -334,12 +437,13 @@ def construir_prompt_extraccion(articulo: RawNewsItem) -> tuple[str, str]:
         "4. Responde SOLO con JSON válido conforme al esquema solicitado."
     )
     clubes_hint = ", ".join(articulo.clubes_detectados) if articulo.clubes_detectados else "ninguno"
+    resumen_acotado = _recortar_resumen(articulo.summary, max_resumen_chars)
     user_prompt = (
         f"Fuente: {articulo.source}\n"
         f"Fecha publicación UTC: {articulo.published_at_utc.isoformat()}\n"
         f"Clubes detectados (referencia): {clubes_hint}\n"
         f"Titular: {articulo.title}\n"
-        f"Resumen: {articulo.summary}\n"
+        f"Resumen: {resumen_acotado}\n"
     )
     return system_prompt, user_prompt
 
@@ -429,7 +533,7 @@ def adaptar_schema_gemini(json_schema: dict[str, Any]) -> dict[str, Any]:
 
 
 class OpenAICompatibleClient:
-    """Cliente HTTP liviano para endpoints compatibles con OpenAI Chat Completions."""
+    """Cliente HTTP liviano para endpoints OpenAI-compatible (Groq, Cerebras, OpenRouter, etc.)."""
 
     def __init__(
         self,
@@ -438,11 +542,33 @@ class OpenAICompatibleClient:
         model: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
         timeout_seconds: float = 30.0,
+        nombre: str = "openai",
+        extra_headers: Sequence[tuple[str, str]] = (),
+        usar_json_schema: bool = True,
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = float(timeout_seconds)
+        self.nombre = nombre
+        self.extra_headers = dict(extra_headers)
+        self.usar_json_schema = usar_json_schema
+
+    def _enviar(self, payload: dict[str, Any]) -> str:
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+            **self.extra_headers,
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return str(data["choices"][0]["message"]["content"])
 
     def complete_json(
         self,
@@ -450,34 +576,47 @@ class OpenAICompatibleClient:
         user_prompt: str,
         json_schema: dict[str, Any],
     ) -> str:
-        payload = {
+        if self.usar_json_schema:
+            payload_schema = {
+                "model": self.model,
+                "temperature": 0.0,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "extraccion_eventos_futbol_cl",
+                        "strict": False,
+                        "schema": json_schema,
+                    },
+                },
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            }
+            try:
+                return self._enviar(payload_schema)
+            except urllib.error.HTTPError as exc:
+                # Algunos modelos/endpoints free-tier solo soportan `json_object`, no `json_schema`.
+                if exc.code != 400:
+                    raise
+                self.usar_json_schema = False
+
+        esquema_compacto = json.dumps(adaptar_schema_gemini(json_schema), ensure_ascii=False)
+        system_con_esquema = (
+            f"{system_prompt}\n\n"
+            f"Responde ÚNICAMENTE un objeto JSON válido que siga exactamente este esquema:\n"
+            f"{esquema_compacto}"
+        )
+        payload_obj = {
             "model": self.model,
             "temperature": 0.0,
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "extraccion_eventos_futbol_cl",
-                    "strict": False,
-                    "schema": json_schema,
-                },
-            },
+            "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": system_con_esquema},
                 {"role": "user", "content": user_prompt},
             ],
         }
-        req = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.api_key}",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return str(data["choices"][0]["message"]["content"])
+        return self._enviar(payload_obj)
 
 
 class GeminiClient:
@@ -489,10 +628,12 @@ class GeminiClient:
         api_key: str,
         model: str = "gemini-2.5-flash",
         timeout_seconds: float = 30.0,
+        nombre: str = "gemini",
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.timeout_seconds = float(timeout_seconds)
+        self.nombre = nombre
 
     def complete_json(
         self,
@@ -524,30 +665,205 @@ class GeminiClient:
         return str(data["candidates"][0]["content"]["parts"][0]["text"])
 
 
-def crear_cliente_llm_desde_env() -> LLMClient:
-    """Construye un `LLMClient` desde `LLM_PROVIDER`, `LLM_API_KEY` y `LLM_MODEL`."""
-    provider = os.environ.get("LLM_PROVIDER", "gemini").strip().casefold()
-    api_key = os.environ.get("LLM_API_KEY", "").strip()
-    model = os.environ.get("LLM_MODEL", "").strip()
+def _es_error_fatal_proveedor(exc: Exception) -> bool:
+    """True para errores de credenciales/autorización donde reintentar en la corrida no sirve."""
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in {401, 403}
 
-    if not api_key:
+
+class FallbackLLMClient:
+    """Orquesta una cadena de proveedores LLM con rotación automática y *circuit breaker*.
+
+    Ideal para operar sobre *free tiers* (Gemini AI Studio, Groq, Cerebras, OpenRouter,
+    Mistral, GitHub Models): si el proveedor primario responde `429` (cuota/RPM), `5xx`
+    o timeout, la consulta rota inmediatamente al siguiente proveedor disponible.
+    """
+
+    def __init__(
+        self,
+        proveedores: Sequence[tuple[str, LLMClient]],
+        *,
+        max_errores_consecutivos: int = 2,
+    ) -> None:
+        if not proveedores:
+            raise ConfiguracionLLMError("FallbackLLMClient requiere al menos un proveedor.")
+        if max_errores_consecutivos < 1:
+            raise ValueError("max_errores_consecutivos debe ser >= 1.")
+
+        self._proveedores: tuple[tuple[str, LLMClient], ...] = tuple(proveedores)
+        self.max_errores_consecutivos = max_errores_consecutivos
+        self.uso_por_proveedor: dict[str, int] = {nombre: 0 for nombre, _ in self._proveedores}
+        self.errores_por_proveedor: dict[str, int] = {nombre: 0 for nombre, _ in self._proveedores}
+        self._errores_consecutivos: dict[str, int] = {nombre: 0 for nombre, _ in self._proveedores}
+        self._deshabilitados: set[str] = set()
+
+    @property
+    def nombres_proveedores(self) -> tuple[str, ...]:
+        """Retorna los nombres de los proveedores en el orden de prioridad configurado."""
+        return tuple(nombre for nombre, _ in self._proveedores)
+
+    @property
+    def proveedores_deshabilitados(self) -> frozenset[str]:
+        """Retorna el conjunto de proveedores temporalmente cortados por el *circuit breaker*."""
+        return frozenset(self._deshabilitados)
+
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any],
+    ) -> str:
+        errores: list[str] = []
+        activos = [
+            (nombre, cliente)
+            for nombre, cliente in self._proveedores
+            if nombre not in self._deshabilitados
+        ]
+        if not activos:
+            raise RuntimeError(
+                "Todos los proveedores LLM de la cadena de fallback quedaron deshabilitados "
+                f"en esta corrida: {sorted(self._deshabilitados)}."
+            )
+
+        for nombre, cliente in activos:
+            try:
+                respuesta = cliente.complete_json(system_prompt, user_prompt, json_schema)
+            except Exception as exc:  # noqa: BLE001
+                self.errores_por_proveedor[nombre] += 1
+                self._errores_consecutivos[nombre] += 1
+                errores.append(f"{nombre}: {type(exc).__name__}({exc})")
+                if (
+                    _es_error_fatal_proveedor(exc)
+                    or self._errores_consecutivos[nombre] >= self.max_errores_consecutivos
+                ):
+                    self._deshabilitados.add(nombre)
+                continue
+
+            self._errores_consecutivos[nombre] = 0
+            self.uso_por_proveedor[nombre] += 1
+            return respuesta
+
+        raise RuntimeError("Fallaron todos los proveedores LLM en fallback: " + " | ".join(errores))
+
+
+def _construir_cliente_desde_catalogo(
+    nombre: str,
+    *,
+    api_key: str,
+    model_override: str = "",
+    base_url_override: str = "",
+) -> LLMClient:
+    cfg = PROVEEDORES_LLM_CATALOGO[nombre]
+    modelo = model_override or os.environ.get(cfg.env_model, "").strip() or cfg.modelo_default
+    if cfg.tipo == "gemini":
+        return GeminiClient(api_key=api_key, model=modelo, nombre=nombre)
+    base_url = base_url_override or cfg.base_url
+    return OpenAICompatibleClient(
+        api_key=api_key,
+        model=modelo,
+        base_url=base_url,
+        nombre=nombre,
+        extra_headers=cfg.extra_headers,
+    )
+
+
+def crear_cliente_llm_desde_env() -> LLMClient:
+    """Construye un `LLMClient` (o `FallbackLLMClient`) a partir de variables de entorno.
+
+    Soporta dos modos (combinables):
+        1. **Cadena de fallback multi-proveedor (recomendado para free tiers):**
+           Define las API keys disponibles (`GEMINI_API_KEY`, `GROQ_API_KEY`,
+           `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY`, `MISTRAL_API_KEY`,
+           `GITHUB_MODELS_TOKEN`, `OPENAI_API_KEY`) y opcionalmente el orden en
+           `LLM_PROVIDERS=gemini,groq,cerebras,openrouter`.
+        2. **Modo legado de proveedor único:**
+           `LLM_PROVIDER` + `LLM_API_KEY` (+ opcional `LLM_MODEL`, `LLM_BASE_URL`).
+    """
+    raw_lista = os.environ.get("LLM_PROVIDERS", "").strip()
+    orden_solicitado: list[str]
+    if raw_lista:
+        orden_solicitado = [p.strip().casefold() for p in raw_lista.split(",") if p.strip()]
+        desconocidos = [
+            p
+            for p in orden_solicitado
+            if p not in PROVEEDORES_LLM_CATALOGO and p != "openai_compatible"
+        ]
+        if desconocidos:
+            soportados = ", ".join(ORDEN_FALLBACK_DEFAULT)
+            raise ConfiguracionLLMError(
+                f"Proveedores LLM no soportados en LLM_PROVIDERS: {desconocidos}. "
+                f"Usa valores de: {soportados}."
+            )
+    else:
+        orden_solicitado = list(ORDEN_FALLBACK_DEFAULT)
+
+    cadena: list[tuple[str, LLMClient]] = []
+    vistas: set[str] = set()
+
+    # 1) Recolectar proveedores configurados con su propia variable de API key.
+    for nombre in orden_solicitado:
+        clave_canon = "openai" if nombre == "openai_compatible" else nombre
+        if clave_canon in vistas:
+            continue
+        cfg = PROVEEDORES_LLM_CATALOGO[clave_canon]
+        api_key = os.environ.get(cfg.env_api_key, "").strip()
+        if not api_key:
+            continue
+        base_url_override = (
+            os.environ.get("LLM_BASE_URL", "").strip() if clave_canon == "openai" else ""
+        )
+        cadena.append(
+            (
+                clave_canon,
+                _construir_cliente_desde_catalogo(
+                    clave_canon,
+                    api_key=api_key,
+                    base_url_override=base_url_override,
+                ),
+            )
+        )
+        vistas.add(clave_canon)
+
+    # 2) Compatibilidad con variables genéricas LLM_PROVIDER / LLM_API_KEY / LLM_MODEL.
+    legacy_key = os.environ.get("LLM_API_KEY", "").strip()
+    if legacy_key:
+        legacy_provider = os.environ.get("LLM_PROVIDER", "gemini").strip().casefold()
+        legacy_model = os.environ.get("LLM_MODEL", "").strip()
+        legacy_base_url = os.environ.get("LLM_BASE_URL", "").strip()
+
+        if legacy_provider == "openai_compatible":
+            clave_legacy = "openai"
+        elif legacy_provider in PROVEEDORES_LLM_CATALOGO:
+            clave_legacy = legacy_provider
+        else:
+            soportados = ", ".join(ORDEN_FALLBACK_DEFAULT)
+            raise ConfiguracionLLMError(
+                f"Proveedor LLM no soportado: {legacy_provider!r}. Usa uno de: {soportados}."
+            )
+
+        if clave_legacy not in vistas:
+            cliente_legacy = _construir_cliente_desde_catalogo(
+                clave_legacy,
+                api_key=legacy_key,
+                model_override=legacy_model,
+                base_url_override=legacy_base_url,
+            )
+            # Si no se especificó LLM_PROVIDERS explícito, priorizar el proveedor legado.
+            if not raw_lista:
+                cadena.insert(0, (clave_legacy, cliente_legacy))
+            else:
+                cadena.append((clave_legacy, cliente_legacy))
+            vistas.add(clave_legacy)
+
+    if not cadena:
         raise ConfiguracionLLMError(
-            "Falta la variable de entorno LLM_API_KEY. "
+            "Faltan credenciales LLM en el entorno (ej. GEMINI_API_KEY, GROQ_API_KEY, "
+            "CEREBRAS_API_KEY, OPENROUTER_API_KEY o LLM_API_KEY). "
             "Configura `.env` (ver `.env.example`) o inyecta un `LLMClient` explícito."
         )
 
-    if provider == "gemini":
-        return GeminiClient(api_key=api_key, model=model or "gemini-2.5-flash")
-    if provider in {"openai", "openai_compatible"}:
-        base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").strip()
-        return OpenAICompatibleClient(
-            api_key=api_key,
-            model=model or "gpt-4o-mini",
-            base_url=base_url,
-        )
-    raise ConfiguracionLLMError(
-        f"Proveedor LLM no soportado: {provider!r}. Usa 'gemini' u 'openai'."
-    )
+    if len(cadena) == 1:
+        return cadena[0][1]
+    return FallbackLLMClient(cadena)
 
 
 def extraer_eventos(
@@ -626,6 +942,7 @@ def ejecutar_extraccion_incremental(
     max_llm_calls: int | None = None,
     ventana_horas: float = VENTANA_HORAS_DEFAULT,
     solo_clubes_catalogo: bool = True,
+    delay_segundos: float = 0.0,
     reset_state: bool = False,
     dry_run: bool = False,
 ) -> ResultadoExtraccionIncremental:
@@ -643,6 +960,8 @@ def ejecutar_extraccion_incremental(
     """
     if max_llm_calls is not None and max_llm_calls < 0:
         raise ValueError(f"max_llm_calls debe ser >= 0; recibido {max_llm_calls}.")
+    if delay_segundos < 0.0:
+        raise ValueError(f"delay_segundos debe ser >= 0; recibido {delay_segundos}.")
 
     articulos = ArchivoNoticiasJSONL(input_path).cargar_items()
     archivo_estado = ArchivoEstadoExtractor(state_path)
@@ -698,8 +1017,10 @@ def ejecutar_extraccion_incremental(
     errores_por_item: dict[str, str] = {}
     llamadas_llm = 0
 
-    for art in lote:
+    for idx, art in enumerate(lote):
         assert cliente_activo is not None
+        if idx > 0 and delay_segundos > 0.0:
+            time.sleep(delay_segundos)
         try:
             extraidos = extraer_eventos(
                 art,
@@ -735,6 +1056,13 @@ def ejecutar_extraccion_incremental(
         estado.total_eventos_extraidos += len(eventos_nuevos)
         archivo_estado.guardar(estado)
 
+    uso_por_proveedor: dict[str, int] = {}
+    if isinstance(cliente_activo, FallbackLLMClient):
+        uso_por_proveedor = dict(cliente_activo.uso_por_proveedor)
+    elif cliente_activo is not None and llamadas_llm > 0:
+        nombre_cli = str(getattr(cliente_activo, "nombre", type(cliente_activo).__name__))
+        uso_por_proveedor = {nombre_cli: llamadas_llm}
+
     confirmados = sum(1 for ev in eventos_finales if ev.es_confirmado)
     return ResultadoExtraccionIncremental(
         total_articulos_raw=len(articulos),
@@ -748,6 +1076,7 @@ def ejecutar_extraccion_incremental(
         pendientes_por_limite=pendientes_por_limite,
         errores_por_item=errores_por_item,
         eventos=tuple(eventos_finales),
+        uso_por_proveedor=uso_por_proveedor,
     )
 
 
@@ -788,6 +1117,12 @@ def _cli() -> None:
         help="Límite máximo de llamadas al LLM en esta corrida (opcional).",
     )
     parser.add_argument(
+        "--delay-seconds",
+        type=float,
+        default=0.0,
+        help="Pausa en segundos entre llamadas LLM (útil para respetar RPM en free tiers).",
+    )
+    parser.add_argument(
         "--ventana-horas",
         type=float,
         default=VENTANA_HORAS_DEFAULT,
@@ -813,6 +1148,7 @@ def _cli() -> None:
         state_path=args.state,
         max_antiguedad_dias=max_age,
         max_llm_calls=args.max_llm_calls,
+        delay_segundos=args.delay_seconds,
         ventana_horas=args.ventana_horas,
         reset_state=args.reset_state,
         dry_run=args.dry_run,
@@ -846,6 +1182,10 @@ def _cli() -> None:
         return
 
     print(f"Llamadas LLM exitosas: {res.llamadas_llm}")
+    if res.uso_por_proveedor:
+        detalle = ", ".join(f"{k}={v}" for k, v in res.uso_por_proveedor.items() if v > 0)
+        if detalle:
+            print(f"Distribución por proveedor: {detalle}")
     if res.pendientes_por_limite:
         print(f"Candidatos diferidos por --max-llm-calls: {res.pendientes_por_limite}")
     if res.errores_por_item:

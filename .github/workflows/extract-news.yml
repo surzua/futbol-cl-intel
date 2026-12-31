@@ -14,6 +14,10 @@ on:
         description: "Antigüedad máxima de artículos en días"
         required: false
         default: "14"
+      delay_seconds:
+        description: "Pausa en segundos entre llamadas LLM (protege RPM en free tiers)"
+        required: false
+        default: "1.5"
       dry_run:
         description: "Solo ejecutar pre-filtro sin invocar LLM ni commitear"
         type: boolean
@@ -69,12 +73,31 @@ jobs:
       - name: Ejecutar extracción incremental de eventos NewsEvent
         id: run_extract
         env:
-          LLM_PROVIDER: ${{ secrets.LLM_PROVIDER || vars.LLM_PROVIDER || 'gemini' }}
+          # Cadena de fallback multi-proveedor (free tiers + comerciales)
+          LLM_PROVIDERS: ${{ secrets.LLM_PROVIDERS || vars.LLM_PROVIDERS || '' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL || vars.GEMINI_MODEL || '' }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL: ${{ secrets.GROQ_MODEL || vars.GROQ_MODEL || '' }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          CEREBRAS_MODEL: ${{ secrets.CEREBRAS_MODEL || vars.CEREBRAS_MODEL || '' }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ secrets.OPENROUTER_MODEL || vars.OPENROUTER_MODEL || '' }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          MISTRAL_MODEL: ${{ secrets.MISTRAL_MODEL || vars.MISTRAL_MODEL || '' }}
+          GITHUB_MODELS_TOKEN: ${{ secrets.GITHUB_MODELS_TOKEN }}
+          GITHUB_MODELS_MODEL: ${{ secrets.GITHUB_MODELS_MODEL || vars.GITHUB_MODELS_MODEL || '' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL || vars.OPENAI_MODEL || '' }}
+          # Compatibilidad modo legado
+          LLM_PROVIDER: ${{ secrets.LLM_PROVIDER || vars.LLM_PROVIDER || '' }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ secrets.LLM_MODEL || vars.LLM_MODEL || '' }}
           LLM_BASE_URL: ${{ secrets.LLM_BASE_URL || vars.LLM_BASE_URL || '' }}
+          # Parámetros de corrida
           INPUT_MAX_LLM_CALLS: ${{ inputs.max_llm_calls || '40' }}
           INPUT_MAX_AGE_DAYS: ${{ inputs.max_age_days || '14' }}
+          INPUT_DELAY_SECONDS: ${{ inputs.delay_seconds || '1.5' }}
           INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
           INPUT_RESET_STATE: ${{ inputs.reset_state || false }}
         run: |
@@ -85,10 +108,18 @@ jobs:
             exit 0
           fi
 
+          HAS_KEY=false
+          for k in "$GEMINI_API_KEY" "$GROQ_API_KEY" "$CEREBRAS_API_KEY" "$OPENROUTER_API_KEY" "$MISTRAL_API_KEY" "$GITHUB_MODELS_TOKEN" "$OPENAI_API_KEY" "$LLM_API_KEY"; do
+            if [ -n "$k" ]; then
+              HAS_KEY=true
+              break
+            fi
+          done
+
           EXTRA_ARGS=()
           EFFECTIVE_DRY_RUN="$INPUT_DRY_RUN"
-          if [ "$EFFECTIVE_DRY_RUN" != "true" ] && [ -z "$LLM_API_KEY" ]; then
-            echo "⚠️ Secret LLM_API_KEY no configurado en GitHub Actions; ejecutando en --dry-run."
+          if [ "$EFFECTIVE_DRY_RUN" != "true" ] && [ "$HAS_KEY" != "true" ]; then
+            echo "⚠️ Sin secrets de API LLM configurados; ejecutando en --dry-run."
             EFFECTIVE_DRY_RUN="true"
           fi
           if [ "$EFFECTIVE_DRY_RUN" = "true" ]; then
@@ -104,6 +135,7 @@ jobs:
             --state shadow_data/interim/extractor_state.json \
             --max-age-days "$INPUT_MAX_AGE_DAYS" \
             --max-llm-calls "$INPUT_MAX_LLM_CALLS" \
+            --delay-seconds "$INPUT_DELAY_SECONDS" \
             "${EXTRA_ARGS[@]}" | tee extract_summary.txt
 
           {

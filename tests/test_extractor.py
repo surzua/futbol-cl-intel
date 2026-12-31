@@ -1,6 +1,8 @@
 """Pruebas unitarias para el extractor estructurado LLM, pre-filtro y cursor incremental."""
 
+import io
 import json
+import urllib.error
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,9 @@ from noticias.extractor import (
     ArchivoEstadoExtractor,
     ArchivoEventosJSONL,
     ConfiguracionLLMError,
+    FallbackLLMClient,
+    GeminiClient,
+    OpenAICompatibleClient,
     RespuestaExtraccionLLM,
     adaptar_schema_gemini,
     construir_prompt_extraccion,
@@ -282,20 +287,34 @@ class TestExtraccionEstructuradaYAnclaje:
         assert ev.timestamp_utc == t2
 
     def test_prompt_y_error_sin_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("LLM_API_KEY", raising=False)
+        for var in (
+            "LLM_API_KEY",
+            "LLM_PROVIDERS",
+            "GEMINI_API_KEY",
+            "GROQ_API_KEY",
+            "CEREBRAS_API_KEY",
+            "OPENROUTER_API_KEY",
+            "MISTRAL_API_KEY",
+            "GITHUB_MODELS_TOKEN",
+            "OPENAI_API_KEY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
         with pytest.raises(ConfiguracionLLMError, match="LLM_API_KEY"):
             crear_cliente_llm_desde_env()
 
         art = _articulo(
             source="RedGol",
             title="Audax Italiano prepara rotación por Copa Sudamericana",
-            summary="El DT guardará titulares este fin de semana.",
+            summary="El DT guardará titulares este fin de semana. " + ("detalle " * 400),
             ts=datetime(2026, 4, 10, 12, 0, tzinfo=UTC) + timedelta(hours=1),
             clubes=("Audax Italiano",),
         )
-        sys_p, usr_p = construir_prompt_extraccion(art)
+        sys_p, usr_p = construir_prompt_extraccion(art, max_resumen_chars=300)
         assert "rotacion_copa" in sys_p
         assert "Audax Italiano" in usr_p
+        assert len(usr_p) < 600
+        assert usr_p.rstrip().endswith("...")
 
         with pytest.raises(ConfiguracionLLMError):
             extraer_eventos(art, aplicar_prefiltro=False)
@@ -541,3 +560,131 @@ class TestExtraccionIncremental:
         assert res_2.llamadas_llm == 2
         assert res_2.eventos_totales_deduplicados == 2
         assert res_2.errores_por_item == {}
+
+
+class TestCadenaFallbackLLM:
+    """Valida cadena multi-proveedor, circuit breaker, degradación json_object y env config."""
+
+    def test_rotacion_fallback_y_circuit_breaker(self) -> None:
+        http_429 = urllib.error.HTTPError(
+            url="https://api.ejemplo/v1",
+            code=429,
+            msg="Too Many Requests",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(b"{}"),
+        )
+        http_401 = urllib.error.HTTPError(
+            url="https://api.ejemplo/v1",
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(b"{}"),
+        )
+        primario = _FakeLLMClient([http_429, http_429])
+        secundario_invalido = _FakeLLMClient([http_401])
+        terciario = _FakeLLMClient(
+            [
+                '{"eventos": []}',
+                '{"eventos": []}',
+                '{"eventos": []}',
+            ]
+        )
+
+        fallback = FallbackLLMClient(
+            [
+                ("gemini", primario),
+                ("groq", secundario_invalido),
+                ("openrouter", terciario),
+            ],
+            max_errores_consecutivos=2,
+        )
+
+        schema = RespuestaExtraccionLLM.model_json_schema()
+        # Llamada 1: gemini da 429 (1er fallo), groq da 401 (deshabilitado inmediato), openrouter OK
+        assert fallback.complete_json("sys", "usr", schema) == '{"eventos": []}'
+        assert "groq" in fallback.proveedores_deshabilitados
+        assert "gemini" not in fallback.proveedores_deshabilitados
+
+        # Llamada 2: gemini da 429 por 2ª vez consecutiva -> se deshabilita, openrouter OK
+        assert fallback.complete_json("sys", "usr", schema) == '{"eventos": []}'
+        assert "gemini" in fallback.proveedores_deshabilitados
+
+        # Llamada 3: va directo a openrouter sin volver a llamar a gemini ni groq
+        assert fallback.complete_json("sys", "usr", schema) == '{"eventos": []}'
+        assert primario.llamadas == 2
+        assert secundario_invalido.llamadas == 1
+        assert terciario.llamadas == 3
+        assert fallback.uso_por_proveedor == {"gemini": 0, "groq": 0, "openrouter": 3}
+
+    def test_crear_cliente_desde_env_autodetecta_cadena_y_respeta_orden(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        for var in (
+            "LLM_API_KEY",
+            "LLM_PROVIDER",
+            "LLM_PROVIDERS",
+            "GEMINI_API_KEY",
+            "GROQ_API_KEY",
+            "CEREBRAS_API_KEY",
+            "OPENROUTER_API_KEY",
+            "MISTRAL_API_KEY",
+            "GITHUB_MODELS_TOKEN",
+            "OPENAI_API_KEY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        monkeypatch.setenv("GEMINI_API_KEY", "key-gemini")
+        monkeypatch.setenv("GROQ_API_KEY", "key-groq")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "key-or")
+
+        cliente = crear_cliente_llm_desde_env()
+        assert isinstance(cliente, FallbackLLMClient)
+        assert cliente.nombres_proveedores == ("gemini", "groq", "openrouter")
+
+        # Respetar orden explícito en LLM_PROVIDERS
+        monkeypatch.setenv("LLM_PROVIDERS", "groq,gemini")
+        cliente_orden = crear_cliente_llm_desde_env()
+        assert isinstance(cliente_orden, FallbackLLMClient)
+        assert cliente_orden.nombres_proveedores == ("groq", "gemini")
+
+        # Proveedor único retorna cliente directo sin envoltorio
+        monkeypatch.delenv("GROQ_API_KEY")
+        monkeypatch.delenv("OPENROUTER_API_KEY")
+        monkeypatch.delenv("LLM_PROVIDERS")
+        cliente_unico = crear_cliente_llm_desde_env()
+        assert isinstance(cliente_unico, GeminiClient)
+
+    def test_openai_compatible_degrada_a_json_object_en_http_400(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cliente = OpenAICompatibleClient(
+            api_key="test-key",
+            model="llama-3.3-70b-versatile",
+            base_url="https://api.groq.com/openai/v1",
+            nombre="groq",
+        )
+        payloads_enviados: list[dict[str, Any]] = []
+
+        def _fake_enviar(payload: dict[str, Any]) -> str:
+            payloads_enviados.append(payload)
+            if len(payloads_enviados) == 1:
+                raise urllib.error.HTTPError(
+                    url="https://api.groq.com/openai/v1/chat/completions",
+                    code=400,
+                    msg="Bad Request",
+                    hdrs=None,  # type: ignore[arg-type]
+                    fp=io.BytesIO(b'{"error": "json_schema unsupported"}'),
+                )
+            return '{"eventos": []}'
+
+        monkeypatch.setattr(cliente, "_enviar", _fake_enviar)
+        schema = RespuestaExtraccionLLM.model_json_schema()
+
+        resp = cliente.complete_json("sys", "usr", schema)
+        assert resp == '{"eventos": []}'
+        assert len(payloads_enviados) == 2
+        assert payloads_enviados[0]["response_format"]["type"] == "json_schema"
+        assert payloads_enviados[1]["response_format"] == {"type": "json_object"}
+        assert cliente.usar_json_schema is False

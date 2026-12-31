@@ -30,7 +30,8 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
   * [x] Agregar tests unitarios para el cursor incremental y el filtro de antigüedad en `tests/test_extractor.py`.
   * [x] Crear workflow o paso automatizado (en `.github/workflows/`) que ejecute la extracción incremental y persista `interim/eventos_deduplicados.jsonl` en la rama `data-shadow`.
   * [x] Agregar atajo `make pull-shadow-all` (o ampliar `make pull-shadow-rss`) en `Makefile` para traer noticias crudas + eventos deduplicados en local.
-  * [ ] Configurar `LLM_API_KEY` (y opcionalmente `LLM_PROVIDER` / `LLM_MODEL`) en `.env` local y en GitHub Repository Secrets, y verificar la primera corrida real sobre `data-shadow`.
+  * [x] Implementar cadena de fallback multi-proveedor (`FallbackLLMClient`) con *circuit breaker* y recorte de resúmenes largos (`MAX_RESUMEN_PROMPT_CHARS=1500`) para operar sobre *free tiers* (`gemini`, `groq`, `cerebras`, `openrouter`, `mistral`, `github`).
+  * [ ] Configurar al menos 1–2 API keys gratuitas (ej. `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`) en `.env` local y en GitHub Repository Secrets, y verificar la primera corrida real sobre `data-shadow`.
 * **Criterio de terminado:** tras correr el extractor sobre `data-shadow`, `eventos_deduplicados.jsonl` contiene `NewsEvent` válidos con trazabilidad de fuentes, una segunda ejecución sobre los mismos artículos realiza `0` llamadas al LLM, y se observan eventos confirmados (`c_e = 1`) reales.
 
 ---
