@@ -485,8 +485,8 @@ def ejecutar_ciclo_shadow(
                         horizonte=horizonte,
                         estado=EstadoAccionSnapshot.DIFERIDO_ESPERANDO_PLANILLA,
                         detalle=(
-                            f"Planilla oficial aún no publicada ({minutos_restantes:.0f} min "
-                            f"para kickoff > umbral {ventanas_eff.esperar_planilla_hasta_min:.0f}m)."
+                            f"Planilla oficial aún no publicada ({minutos_restantes:.0f} min para "
+                            f"kickoff > umbral {ventanas_eff.esperar_planilla_hasta_min:.0f}m)."
                         ),
                         alineacion=alineacion,
                     )
@@ -625,12 +625,16 @@ def ejecutar_ciclo_shadow(
 
 def formatear_reporte_runner(reporte: ReporteShadowRunner) -> str:
     """Formatea un resumen legible de la corrida para consola y GitHub Step Summary."""
+    estado_modelo = (
+        f"entrenado ({reporte.n_partidos_entrenamiento} partidos)"
+        if reporte.modelo_entrenado
+        else "no requerido (0 pendientes)"
+    )
     lineas = [
         f"Referencia UTC           : {reporte.ahora_utc.isoformat()}",
         f"Modo                     : {'dry-run' if reporte.dry_run else 'producción (shadow)'}",
         f"Temporadas entrenamiento : {list(reporte.temporadas_entrenamiento)}",
-        f"Modelo Dixon-Coles       : "
-        f"{'entrenado (' + str(reporte.n_partidos_entrenamiento) + ' partidos)' if reporte.modelo_entrenado else 'no requerido (0 pendientes)'}",
+        f"Modelo Dixon-Coles       : {estado_modelo}",
         f"Eventos NewsEvent <= t   : {reporte.n_eventos_cargados}",
         f"Fixtures futuros ESPN    : {reporte.n_fixtures_programados}",
         f"En ventana T-24h / T-45m : {reporte.n_en_ventana}",

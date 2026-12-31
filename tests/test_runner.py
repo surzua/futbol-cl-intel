@@ -377,7 +377,7 @@ class TestRunnerShadowModeIntegracion:
         assert rep_60m.modelo_entrenado is False
         assert not store.exists(fx.match_id, HorizonteSnapshot.T_45M)
 
-        # 2. A T-25m todavía sin planilla (<= umbral 35m): congela igualmente para no perder el partido
+        # 2. A T-25m sin planilla (<= umbral 35m): congela igual para no perder el partido
         rep_25m = ejecutar_ciclo_shadow(
             connector=connector,
             store=store,
