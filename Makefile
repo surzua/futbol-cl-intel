@@ -1,4 +1,4 @@
-.PHONY: sync test lint format check benchmark capture-rss radar-dry-run clean
+.PHONY: sync test lint format check benchmark capture-rss pull-shadow-rss radar-dry-run clean
 
 sync:
 	uv sync
@@ -21,6 +21,11 @@ benchmark:
 
 capture-rss:
 	uv run python -m ingesta.rss
+
+pull-shadow-rss:
+	mkdir -p data/raw/rss
+	git fetch origin data-shadow
+	git show origin/data-shadow:rss/noticias_raw.jsonl > data/raw/rss/noticias_raw.jsonl
 
 radar-dry-run:
 	uv run python -m noticias.extractor --dry-run

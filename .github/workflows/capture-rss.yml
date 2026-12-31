@@ -1,0 +1,73 @@
+name: Capture RSS (Shadow Mode)
+
+on:
+  workflow_dispatch:
+    inputs:
+      timeout:
+        description: "Timeout HTTP por fuente RSS (segundos)"
+        required: false
+        default: "15"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: capture-rss-shadow
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout código (main)
+        uses: actions/checkout@v4
+
+      - name: Instalar uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sincronizar dependencias
+        run: uv sync --locked
+
+      - name: Preparar rama append-only (data-shadow)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p shadow_data
+          git -C shadow_data init
+          git -C shadow_data config user.name "github-actions[bot]"
+          git -C shadow_data config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C shadow_data remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git -C shadow_data ls-remote --exit-code --heads origin data-shadow >/dev/null 2>&1; then
+            git -C shadow_data fetch --depth 1 origin data-shadow
+            git -C shadow_data checkout -B data-shadow FETCH_HEAD
+          else
+            git -C shadow_data checkout --orphan data-shadow
+            printf '# Shadow-mode RSS archive\n\nArchivo append-only generado automáticamente por `.github/workflows/capture-rss.yml`.\n' > shadow_data/README.md
+          fi
+
+      - name: Capturar feeds RSS deportivos chilenos
+        run: |
+          set -o pipefail
+          uv run python -m ingesta.rss \
+            --output shadow_data/rss/noticias_raw.jsonl \
+            --timeout "${{ inputs.timeout || '15' }}" | tee capture_summary.txt
+          {
+            echo "## Captura RSS ($(date -u +'%Y-%m-%d %H:%M:%S UTC'))"
+            echo '```text'
+            cat capture_summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Persistir nuevos artículos en rama data-shadow
+        run: |
+          if [ -z "$(git -C shadow_data status --porcelain)" ]; then
+            echo "Sin artículos nuevos; no se crea commit."
+            exit 0
+          fi
+          TOTAL_LINEAS=$(wc -l < shadow_data/rss/noticias_raw.jsonl | tr -d ' ')
+          TS_UTC=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          git -C shadow_data add -A
+          git -C shadow_data commit -m "chore(rss): capture snapshot ${TS_UTC} (total=${TOTAL_LINEAS})"
+          git -C shadow_data push -u origin data-shadow
