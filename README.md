@@ -87,11 +87,13 @@ uv run ruff format --check src tests
 También puedes usar el `Makefile` incluido:
 
 ```bash
-make sync     # uv sync
-make test     # uv run pytest -v
-make lint     # ruff check + ruff format --check
-make format   # ruff format + ruff check --fix
-make check    # lint + test
+make sync         # uv sync
+make test         # uv run pytest -v
+make lint         # ruff check + ruff format --check
+make format       # ruff format + ruff check --fix
+make check        # lint + test
+make benchmark    # walk-forward y ablación baseline en Primera División CL
+make capture-rss  # captura append-only de feeds RSS deportivos chilenos
 ```
 
 ### Ejemplo mínimo de uso
@@ -130,5 +132,5 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 | --- | --- | --- |
 | **Base** | Estructura modular (`uv`), contratos Pydantic (`NewsEvent`, `MatchSnapshot`), ajuste `tanh` + matriz Poisson y tests | ✅ Completado |
 | **Vía A** | Catálogo canónico, conector histórico ESPN (`chi.1`) + CSV, métricas 1X2 + *devig*, Dixon-Coles MLE y validación *walk-forward* con ablación (`make benchmark`) | ✅ Completado |
-| **Vía B** | Ingesta RSS, deduplicación semántica, extractor LLM estructurado y *snapshots* en *shadow mode* (`T-24h` / `T-45m`) | 🚧 Próximo |
+| **Vía B** | Capturador RSS append-only (`make capture-rss`) y `TemporalFeatureStore` inmutable (`T-24h` / `T-45m`) listos; pendiente extractor LLM y deduplicador semántico | 🚧 En progreso |
 | **Vía C** | Cálculo de $\delta_{\text{XI}}$, integración multimodal y ablación (`Baseline` vs `T-24h` vs `T-45m` vs cuotas sin margen) | ⏳ Pendiente |

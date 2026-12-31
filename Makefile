@@ -1,4 +1,4 @@
-.PHONY: sync test lint format check benchmark clean
+.PHONY: sync test lint format check benchmark capture-rss clean
 
 sync:
 	uv sync
@@ -18,6 +18,9 @@ check: lint test
 
 benchmark:
 	uv run python -m evaluacion.validacion --seasons 2022 2023 2024 2025 2026 --min-train 240 --retrain-days 7
+
+capture-rss:
+	uv run python -m ingesta.rss
 
 clean:
 	rm -rf .pytest_cache .ruff_cache .mypy_cache htmlcov .coverage

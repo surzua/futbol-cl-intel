@@ -384,6 +384,15 @@ _CLUBES_BASE: tuple[ClubInfo, ...] = (
         superficie=SuperficieEstadio.NATURAL,
         aliases=("Deportes Melipilla", "Melipilla", "Potros"),
     ),
+    ClubInfo(
+        team_id="san_luis",
+        nombre_oficial="San Luis de Quillota",
+        estadio="Estadio Municipal Lucio Fariña Fernández",
+        ciudad="Quillota",
+        altitud_m=130,
+        superficie=SuperficieEstadio.SINTETICA,
+        aliases=("San Luis de Quillota", "San Luis", "Canarios", "Los Canarios"),
+    ),
 )
 
 
