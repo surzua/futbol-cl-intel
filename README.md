@@ -212,7 +212,7 @@ print(f"Marcador más probable: {res.marcador_mas_probable} ({res.prob_marcador_
 | Hito | Descripción | Estado |
 | --- | --- | --- |
 | **Captura RSS automatizada** | Cron vía `cron-job.org` → GitHub Actions (`capture-rss.yml`) → rama huérfana `data-shadow` | ✅ En operación |
-| **Extracción LLM incremental** | Workflow encadenado (`extract-news.yml`) con cursor `extractor_state.json` y pre-filtro afinado (pendiente configurar `LLM_API_KEY` en Secrets) | 🟡 Listo para activar |
+| **Extracción LLM incremental** | Workflow encadenado (`extract-news.yml`) con cursor `extractor_state.json`, pre-filtro afinado y cadena fallback multi-proveedor (`groq` → `gemini` → `openrouter` → `nvidia`) | ✅ En operación |
 | **Orquestación de fixtures y cortes** | Runner de calendario (`chi.1`) para congelar automáticamente snapshots `T-24h` y `T-45m` (con planillas oficiales) | ⏳ Pendiente |
 | **Datos de jugadores (`δ_XI`) y xG** | Conector de métricas individuales por 90 min (`PerfilJugadorXI`) y xG/xGA por partido | ⏳ Pendiente |
 | **Cuotas de cierre 1X2** | Registro automatizado de cuotas de cierre para benchmark contra probabilidades *devig* reales | ⏳ Pendiente |

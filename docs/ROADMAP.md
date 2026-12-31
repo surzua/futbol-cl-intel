@@ -18,7 +18,7 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 
 ## 🔄 Fases pendientes (por sesiones de trabajo)
 
-### Fase 1 — Extractor LLM incremental y limpieza del pre-filtro *(Prioridad alta)*
+### Fase 1 — Extractor LLM incremental y limpieza del pre-filtro *(✅ Completada)*
 
 **Objetivo:** transformar las noticias crudas acumuladas en `data-shadow` en eventos estructurados y deduplicados (`NewsEvent`, `c_e ∈ {0, 1}`) sin reprocesar artículos ya evaluados ni gastar tokens en notas viejas.
 
@@ -31,7 +31,7 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
   * [x] Crear workflow o paso automatizado (en `.github/workflows/`) que ejecute la extracción incremental y persista `interim/eventos_deduplicados.jsonl` en la rama `data-shadow`.
   * [x] Agregar atajo `make pull-shadow-all` (o ampliar `make pull-shadow-rss`) en `Makefile` para traer noticias crudas + eventos deduplicados en local.
   * [x] Implementar cadena de fallback multi-proveedor / multi-modelo (`FallbackLLMClient`) con *circuit breaker*, header `User-Agent`, `thinkingBudget=0` en Gemini y recorte de resúmenes largos (`MAX_RESUMEN_PROMPT_CHARS=1500`) para operar sobre *free tiers* (`groq`, `gemini`, `openrouter`, `nvidia`, `cerebras`, `mistral`, `github`).
-  * [ ] Cargar las API keys en GitHub Repository Secrets (`GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`), subir a `main` y verificar la primera corrida automatizada en `data-shadow`.
+  * [x] Cargar las API keys en GitHub Repository Secrets (`GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`), subir a `main` y verificar la primera corrida automatizada en `data-shadow`.
 * **Criterio de terminado:** tras correr el extractor sobre `data-shadow`, `eventos_deduplicados.jsonl` contiene `NewsEvent` válidos con trazabilidad de fuentes, una segunda ejecución sobre los mismos artículos realiza `0` llamadas al LLM, y se observan eventos confirmados (`c_e = 1`) reales.
 
 ---
