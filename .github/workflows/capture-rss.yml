@@ -52,9 +52,14 @@ jobs:
           set -o pipefail
           uv run python -m ingesta.rss \
             --output shadow_data/rss/noticias_raw.jsonl \
+            --health-state shadow_data/rss/feed_health.json \
+            --alert-threshold 3 \
             --timeout "${{ inputs.timeout || '15' }}" | tee capture_summary.txt
           {
             echo "## Captura RSS ($(date -u +'%Y-%m-%d %H:%M:%S UTC'))"
+            if grep -q "ALERTA SALUD RSS" capture_summary.txt; then
+              echo "> ⚠️ **Alerta de salud de feeds detectada**: revisar fuentes con fallos consecutivos abajo."
+            fi
             echo '```text'
             cat capture_summary.txt
             echo '```'

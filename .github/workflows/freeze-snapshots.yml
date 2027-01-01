@@ -98,6 +98,7 @@ jobs:
           uv run python -m features.planteles \
             --output "$SQUADS_OUT" \
             --cache-dir data/raw/espn \
+            --max-age-hours 24 \
             --timeout "$INPUT_TIMEOUT" || echo "Aviso: no se pudo refrescar planteles_xi.json; se usará versión previa si existe."
 
       - name: Ejecutar orquestador de snapshots T-24h / T-45m
@@ -132,8 +133,14 @@ jobs:
             --odds-out shadow_data/processed/cuotas_shadow.jsonl \
             --events-input shadow_data/interim/eventos_deduplicados.jsonl \
             --squads-input "$SQUADS_IN" \
+            --usar-factores-locales \
             --peso-xg 0.75 \
             --usar-xg-proxy-tiros \
+            --xi 0.0025 \
+            --l2-reg 2.5 \
+            --l2-reg-locales 8.0 \
+            --prior-ascendido -0.15 \
+            --descuento-inter-temporada 0.75 \
             --cache-dir data/raw/espn \
             --wait-lineup-until-minutes "$INPUT_WAIT_LINEUP" \
             --timeout "$INPUT_TIMEOUT" \

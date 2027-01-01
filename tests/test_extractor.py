@@ -212,6 +212,35 @@ class TestExtraccionEstructuradaYAnclaje:
         assert ev.c_e == 1
         assert ev.timestamp_utc == art.published_at_utc
 
+    def test_timestamp_efectivo_usa_fetched_si_es_posterior_a_published(self) -> None:
+        t_pub = datetime(2026, 4, 10, 14, 0, tzinfo=UTC)
+        t_fetch = datetime(2026, 4, 10, 16, 30, tzinfo=UTC)
+        art = _articulo(
+            source="Emol Deportes",
+            title="Cobresal confirma lesión de su goleador",
+            summary="Descartado para el duelo de mañana.",
+            ts=t_pub,
+            fetched_ts=t_fetch,
+            clubes=("Cobresal",),
+        )
+        raw_llm = json.dumps(
+            {
+                "eventos": [
+                    {
+                        "categoria": "baja_fisica",
+                        "equipo": "Cobresal",
+                        "jugador": "Diego Coelho",
+                        "p_ausencia": 1.0,
+                        "fuente_oficial": False,
+                        "resumen": "Lesión confirmada.",
+                    }
+                ]
+            }
+        )
+        eventos = parsear_respuesta_llm(raw_llm, art)
+        assert len(eventos) == 1
+        assert eventos[0].timestamp_utc == t_fetch
+
     def test_extraer_y_deduplicar_lote_no_llama_llm_en_irrelevantes_y_confirma_c_e(self) -> None:
         t1 = datetime(2026, 4, 10, 12, 0, tzinfo=UTC)
         t2 = datetime(2026, 4, 10, 16, 0, tzinfo=UTC)
@@ -455,7 +484,8 @@ class TestExtraccionIncremental:
         assert len(eventos_disco) == 1
         assert eventos_disco[0].c_e == 1
         assert eventos_disco[0].num_fuentes_independientes == 2
-        assert eventos_disco[0].timestamp_utc == t2
+        # Anti-leakage: timestamp efectivo usa max(published_at_utc, fetched_at_utc)
+        assert eventos_disco[0].timestamp_utc == t2 + timedelta(minutes=10)
 
         estado = ArchivoEstadoExtractor(state_path).cargar()
         assert estado.processed_item_ids == {art_1.item_id, art_ruido.item_id, art_2.item_id}

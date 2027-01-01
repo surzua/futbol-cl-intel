@@ -10,8 +10,8 @@ Plan operativo para llevar el pipeline desde el **core implementado + captura RS
 
 Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 
-* **Vías A, B y C implementadas y probadas** (`104 tests`, `ruff` limpio, CI en `.github/workflows/ci.yml`).
-* **Baseline walk-forward validado** sobre 1.200 partidos ESPN `chi.1` (2022–2026; Log-Loss `1.0489` vs uniforme `1.0986`).
+* **Vías A, B y C implementadas y probadas** (`157+ tests`, `ruff` limpio, CI en `.github/workflows/ci.yml`).
+* **Baseline walk-forward validado** sobre 1.200 partidos ESPN `chi.1` (2022–2026; Log-Loss `1.0262` con xG-blended + factores locales + prior de ascendido + descuento inter-temporada vs uniforme `1.0986` y mercado *devig* `1.0127`).
 * **Captura RSS *shadow mode* en operación:** `cron-job.org` → `.github/workflows/capture-rss.yml` → rama huérfana *append-only* `data-shadow` (`rss/noticias_raw.jsonl`, 6 medios chilenos).
 
 ---
@@ -103,7 +103,7 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 **Objetivo:** asegurar la salud continua de los crons mientras se acumula muestra y, al superar el umbral estadístico, calibrar empíricamente el modelo multimodal.
 
 * **Tareas de observabilidad (continuas):**
-  * [ ] Agregar chequeo de salud de feeds RSS en `.github/workflows/capture-rss.yml` (detectar si alguna de las 6 fuentes devuelve `0` ítems o error HTTP durante varias ejecuciones seguidas).
+  * [x] Agregar chequeo de salud de feeds RSS en `.github/workflows/capture-rss.yml` (`--health-state shadow_data/rss/feed_health.json`, alertando en Step Summary si una fuente devuelve `0` ítems o error HTTP durante $\ge 3$ corridas seguidas) + filtrado de promos de apuestas y desambiguación de Everton.
   * [ ] Auditar periódicamente `src/ingesta/catalogo.py` al inicio de cada temporada (ascensos/descensos, cambios de estadio o césped sintético/natural).
   * [ ] Controlar el tamaño de la rama `data-shadow` (rotación o compresión anual si supera decenas de MB).
 * **Tareas de calibración (al acumular $\ge 100$–$150$ partidos reales en *shadow mode*):**

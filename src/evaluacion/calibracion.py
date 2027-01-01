@@ -106,6 +106,7 @@ def construir_registros_evaluacion_multimodal(
     cuotas_shadow: Sequence[CuotaPartido1X2] = (),
     predicciones_shadow: Sequence[RegistroPrediccionShadow] = (),
     strict_pre_kickoff: bool = True,
+    max_desfase_kickoff_horas: float | None = 6.0,
 ) -> list[RegistroEvaluacionMultimodal]:
     """Empareja partidos finalizados con snapshots congelados (`T-24h`/`T-45m`) y cuotas de cierre.
 
@@ -113,6 +114,10 @@ def construir_registros_evaluacion_multimodal(
         1. `cuotas_shadow` (`cuotas_shadow.jsonl`), priorizando `T-45m` / captura pre-kickoff.
         2. `predicciones_shadow` (`predicciones_shadow.jsonl`), priorizando `T-45m` sobre `T-24h`.
         3. `RegistroPartido.cuotas_1x2` (cuotas históricas adjuntas al partido).
+
+    Si `max_desfase_kickoff_horas` es distinto de `None`, descarta snapshots cuyo
+    `kickoff_ts` congelado difiera en más de esas horas respecto a `partido.fecha_utc`
+    (protege la calibración frente a partidos suspendidos/reprogramados días después).
     """
     lista_snaps: Sequence[MatchSnapshot] = (
         snapshots.load_all() if isinstance(snapshots, TemporalFeatureStore) else snapshots
@@ -164,6 +169,21 @@ def construir_registros_evaluacion_multimodal(
             if snap_45 is not None and snap_45.cutoff_ts >= kickoff_utc:
                 snap_45 = None
 
+        if max_desfase_kickoff_horas is not None:
+            max_seg = max_desfase_kickoff_horas * 3600.0
+            if (
+                snap_24 is not None
+                and snap_24.kickoff_ts is not None
+                and abs((kickoff_utc - snap_24.kickoff_ts).total_seconds()) > max_seg
+            ):
+                snap_24 = None
+            if (
+                snap_45 is not None
+                and snap_45.kickoff_ts is not None
+                and abs((kickoff_utc - snap_45.kickoff_ts).total_seconds()) > max_seg
+            ):
+                snap_45 = None
+
         if snap_24 is None and snap_45 is None:
             continue
 
@@ -177,7 +197,9 @@ def construir_registros_evaluacion_multimodal(
             cuotas_1x2 = partido.cuotas_1x2
 
         pred_ref = preds_por_match.get(partido.match_id)
-        rho = pred_ref.rho if pred_ref is not None else 0.0
+        snap_ref = snap_45 or snap_24
+        assert snap_ref is not None
+        rho = pred_ref.rho if pred_ref is not None else snap_ref.rho
 
         registros.append(
             RegistroEvaluacionMultimodal(
@@ -229,6 +251,10 @@ class ResultadoAblacionMultimodal:
     delta_ll_t45m_vs_mercado: float | None
     delta_ll_mercado_potencia_vs_base: float | None = None
     delta_ll_mercado_proporcional_vs_base: float | None = None
+    metricas_solo_delta_xi: ResumenMetricas1X2 | None = None
+    metricas_solo_s_news: ResumenMetricas1X2 | None = None
+    delta_ll_solo_delta_xi_vs_base: float | None = None
+    delta_ll_solo_s_news_vs_base: float | None = None
 
 
 def _probs_desde_snapshot(
@@ -579,6 +605,59 @@ def ejecutar_ablacion_multimodal(
         )
         delta_45_vs_24 = ll_45_a - ll_24_a
 
+    # Ablación por componente en el horizonte principal disponible (T-45m o T-24h):
+    # Base + δ_XI (tau=0) y Base + S_news (alpha_xi=0)
+    regs_comp = regs_45 if regs_45 else regs_24
+    horizonte_comp = HorizonteSnapshot.T_45M if regs_45 else HorizonteSnapshot.T_24H
+    met_solo_xi: ResumenMetricas1X2 | None = None
+    met_solo_news: ResumenMetricas1X2 | None = None
+    delta_solo_xi: float | None = None
+    delta_solo_news: float | None = None
+    if regs_comp:
+        out_comp = [int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in regs_comp]
+        snaps_comp = [r.snapshot_para(horizonte_comp) for r in regs_comp]
+        p_base_comp = [
+            _probs_desde_snapshot(
+                snap,
+                alpha_xi=0.0,
+                tau=0.0,
+                kappa=kappa,
+                rho=r.rho,
+                max_goals=max_goals,
+            )
+            for r, snap in zip(regs_comp, snaps_comp, strict=True)
+            if snap is not None
+        ]
+        ll_base_comp = log_loss_1x2(p_base_comp, out_comp)
+        p_solo_xi = [
+            _probs_desde_snapshot(
+                snap,
+                alpha_xi=alpha_xi,
+                tau=0.0,
+                kappa=kappa,
+                rho=r.rho,
+                max_goals=max_goals,
+            )
+            for r, snap in zip(regs_comp, snaps_comp, strict=True)
+            if snap is not None
+        ]
+        p_solo_news = [
+            _probs_desde_snapshot(
+                snap,
+                alpha_xi=0.0,
+                tau=tau,
+                kappa=kappa,
+                rho=r.rho,
+                max_goals=max_goals,
+            )
+            for r, snap in zip(regs_comp, snaps_comp, strict=True)
+            if snap is not None
+        ]
+        met_solo_xi = resumen_evaluacion_1x2(p_solo_xi, out_comp)
+        met_solo_news = resumen_evaluacion_1x2(p_solo_news, out_comp)
+        delta_solo_xi = met_solo_xi.log_loss - ll_base_comp
+        delta_solo_news = met_solo_news.log_loss - ll_base_comp
+
     # Mercado devig
     regs_mkt = [r for r in registros if r.cuotas_1x2 is not None]
     met_mkt_pow: ResumenMetricas1X2 | None = None
@@ -667,6 +746,10 @@ def ejecutar_ablacion_multimodal(
         delta_ll_t45m_vs_mercado=delta_45_vs_mkt,
         delta_ll_mercado_potencia_vs_base=delta_mkt_pow_vs_base,
         delta_ll_mercado_proporcional_vs_base=delta_mkt_prop_vs_base,
+        metricas_solo_delta_xi=met_solo_xi,
+        metricas_solo_s_news=met_solo_news,
+        delta_ll_solo_delta_xi_vs_base=delta_solo_xi,
+        delta_ll_solo_s_news_vs_base=delta_solo_news,
     )
 
 
@@ -693,6 +776,28 @@ def formatear_reporte_ablacion_multimodal(ablacion: ResultadoAblacionMultimodal)
         d = ablacion.delta_ll_t45m_vs_base if ablacion.delta_ll_t45m_vs_base is not None else 0.0
         lineas.append(
             f"| T-45m | {m.n_partidos} | {m.log_loss:.4f} | {m.brier_score:.4f} | "
+            f"{m.rps:.4f} | {m.accuracy:.3f} | {d:+.4f} |"
+        )
+    if ablacion.metricas_solo_delta_xi is not None:
+        m = ablacion.metricas_solo_delta_xi
+        d = (
+            ablacion.delta_ll_solo_delta_xi_vs_base
+            if ablacion.delta_ll_solo_delta_xi_vs_base is not None
+            else 0.0
+        )
+        lineas.append(
+            f"| solo_delta_xi | {m.n_partidos} | {m.log_loss:.4f} | {m.brier_score:.4f} | "
+            f"{m.rps:.4f} | {m.accuracy:.3f} | {d:+.4f} |"
+        )
+    if ablacion.metricas_solo_s_news is not None:
+        m = ablacion.metricas_solo_s_news
+        d = (
+            ablacion.delta_ll_solo_s_news_vs_base
+            if ablacion.delta_ll_solo_s_news_vs_base is not None
+            else 0.0
+        )
+        lineas.append(
+            f"| solo_s_news | {m.n_partidos} | {m.log_loss:.4f} | {m.brier_score:.4f} | "
             f"{m.rps:.4f} | {m.accuracy:.3f} | {d:+.4f} |"
         )
     if ablacion.metricas_mercado_potencia is not None:

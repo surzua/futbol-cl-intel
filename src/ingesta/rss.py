@@ -36,6 +36,34 @@ _USER_AGENT: str = (
 _TAG_HTML_RE = re.compile(r"<[^>]+>")
 _UTM_PREFIXES = ("utm_", "fbclid", "gclid", "mc_cid", "mc_eid")
 
+# Publirreportajes de casas de apuestas frecuentes en feeds RSS chilenos (ej. RedGol)
+_PROMO_APUESTAS_RE = re.compile(
+    r"\b("
+    r"codigo promocional|codigo bonus|bono de bienvenida|como apostar|"
+    r"guia del operador|codigos promocionales"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Desambiguación entre Everton de Viña del Mar (Chile) y Everton FC (Premier League)
+_EVERTON_EXTRANJERO_RE = re.compile(
+    r"\b("
+    r"premier league|goodison|hill dickinson|fa cup|carabao cup|merseyside|"
+    r"liverpool|inglaterra|ingles|inglesa|futbol ingles|manchester|"
+    r"chelsea|arsenal|tottenham|newcastle|aston villa|west ham|fulham|"
+    r"brighton|brentford|crystal palace|nottingham forest|wolves|"
+    r"wolverhampton|bournemouth|leicester|southampton|ipswich"
+    r")\b",
+    re.IGNORECASE,
+)
+_EVERTON_CHILE_RE = re.compile(
+    r"\b("
+    r"vina del mar|sausalito|ruleter\w*|oro y cielo|primera division|"
+    r"campeonato nacional|liga de primera|futbol chileno|anfp|copa chile"
+    r")\b",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class FuenteRSS:
@@ -232,12 +260,26 @@ def detectar_clubes_en_texto(texto: str) -> tuple[str, ...]:
     clave_texto = normalizar_clave_equipo(texto)
     if not clave_texto:
         return ()
+    if _PROMO_APUESTAS_RE.search(clave_texto):
+        return ()
+
+    es_everton_extranjero = bool(
+        _EVERTON_EXTRANJERO_RE.search(clave_texto) and not _EVERTON_CHILE_RE.search(clave_texto)
+    )
 
     encontrados: list[str] = []
     for nombre_oficial, patron in _PATRONES_CLUBES:
         if patron.search(clave_texto):
+            if nombre_oficial == "Everton" and es_everton_extranjero:
+                continue
             encontrados.append(nombre_oficial)
     return tuple(encontrados)
+
+
+def es_articulo_promo_apuestas(title: str) -> bool:
+    """True si el titular corresponde a un publirreportaje de códigos o casas de apuestas."""
+    clave = normalizar_clave_equipo(title)
+    return bool(clave and _PROMO_APUESTAS_RE.search(clave))
 
 
 def _limpiar_html(texto: str | None) -> str:
@@ -309,6 +351,8 @@ def parsear_feed_xml(
             raw_pub = nodo.findtext("pubDate") or nodo.findtext(_DC_DATE_TAG)
 
         if not title or not url:
+            continue
+        if es_articulo_promo_apuestas(title):
             continue
 
         pub_utc = _parsear_fecha_rss(raw_pub, fallback_utc=ahora_utc)
@@ -494,6 +538,82 @@ class ArchivoNoticiasJSONL:
         return items
 
 
+@dataclass(frozen=True, slots=True)
+class SaludFuenteRSS:
+    """Estado acumulado de salud operativa para un feed RSS."""
+
+    fuente: str
+    fallos_consecutivos: int
+    ultimo_conteo: int
+    ultimo_error: str | None = None
+    ultima_ejecucion_utc: str | None = None
+
+
+def actualizar_salud_feeds(
+    resultado: ResultadoCapturaRSS,
+    *,
+    state_path: Path | None = None,
+    umbral_alerta: int = 3,
+    ahora_utc: datetime | None = None,
+) -> tuple[dict[str, SaludFuenteRSS], list[str]]:
+    """Actualiza contador persistente de fallos/ceros consecutivos por fuente RSS.
+
+    Retorna `(estado_por_fuente, alertas)` donde `alertas` lista las fuentes que
+    alcanzaron o superaron `umbral_alerta` ejecuciones seguidas con error o 0 ítems.
+    """
+    ref_iso = (ahora_utc or datetime.now(UTC)).astimezone(UTC).isoformat()
+    previo: dict[str, dict[str, Any]] = {}
+    if state_path is not None and state_path.is_file():
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("fuentes"), dict):
+                previo = raw["fuentes"]
+        except Exception:
+            previo = {}
+
+    estado: dict[str, SaludFuenteRSS] = {}
+    alertas: list[str] = []
+
+    for fuente, cnt in resultado.conteo_por_fuente.items():
+        err = resultado.errores_por_fuente.get(fuente)
+        fallo_actual = err is not None or cnt == 0
+        prev_fallos = int(previo.get(fuente, {}).get("fallos_consecutivos", 0))
+        nuevos_fallos = prev_fallos + 1 if fallo_actual else 0
+        salud = SaludFuenteRSS(
+            fuente=fuente,
+            fallos_consecutivos=nuevos_fallos,
+            ultimo_conteo=cnt,
+            ultimo_error=err,
+            ultima_ejecucion_utc=ref_iso,
+        )
+        estado[fuente] = salud
+        if nuevos_fallos >= max(1, umbral_alerta):
+            motivo = err or "0 ítems devueltos"
+            alertas.append(f"{fuente}: {nuevos_fallos} corridas consecutivas con falla ({motivo})")
+
+    if state_path is not None:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "updated_at_utc": ref_iso,
+            "umbral_alerta": umbral_alerta,
+            "fuentes": {
+                k: {
+                    "fallos_consecutivos": v.fallos_consecutivos,
+                    "ultimo_conteo": v.ultimo_conteo,
+                    "ultimo_error": v.ultimo_error,
+                    "ultima_ejecucion_utc": v.ultima_ejecucion_utc,
+                }
+                for k, v in sorted(estado.items())
+            },
+        }
+        state_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    return estado, alertas
+
+
 def _cli() -> None:
     parser = argparse.ArgumentParser(
         description="Captura feeds RSS deportivos chilenos en archivo append-only JSONL."
@@ -510,6 +630,18 @@ def _cli() -> None:
         default=12.0,
         help="Timeout HTTP por fuente en segundos.",
     )
+    parser.add_argument(
+        "--health-state",
+        type=Path,
+        default=None,
+        help="Ruta opcional JSON para rastrear fallos/ceros consecutivos por fuente RSS.",
+    )
+    parser.add_argument(
+        "--alert-threshold",
+        type=int,
+        default=3,
+        help="Fallos/ceros consecutivos por fuente para emitir alerta de salud (default: 3).",
+    )
     args = parser.parse_args()
 
     colector = MultiFeedRSSCollector(timeout_seconds=args.timeout)
@@ -524,6 +656,17 @@ def _cli() -> None:
         err = resultado.errores_por_fuente.get(fuente)
         sufijo = f" [ERROR: {err}]" if err else ""
         print(f"  - {fuente}: {cnt}{sufijo}")
+
+    if args.health_state is not None:
+        _, alertas = actualizar_salud_feeds(
+            resultado,
+            state_path=args.health_state,
+            umbral_alerta=args.alert_threshold,
+        )
+        if alertas:
+            print("\n⚠️ ALERTA SALUD RSS:")
+            for alerta in alertas:
+                print(f"  - {alerta}")
 
     menciones = Counter(club for it in resultado.items for club in it.clubes_detectados)
     if menciones:

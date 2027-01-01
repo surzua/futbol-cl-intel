@@ -212,3 +212,105 @@ class TestConstruirAusenciasDesdeEventosYPlanilla:
         assert len(ausencias) == 1
         assert ausencias[0].jugador == "Javier Correa"
         assert ausencias[0].p_ausencia == 1.0
+
+    def test_t24h_expira_eventos_antiguos_evitando_bajas_perpetuas(self) -> None:
+        cutoff = datetime(2026, 5, 10, 20, 0, tzinfo=UTC)
+        plantel = _plantel_colo_colo()
+
+        # Suspensión de hace 15 días (> 7 días) y baja física de hace 20 días (> 10 días) -> expiran
+        ev_susp_vieja = NewsEvent(
+            categoria=CategoriaEvento.SUSPENSION,
+            equipo="Colo-Colo",
+            jugador="Arturo Vidal",
+            p_ausencia=1.0,
+            fuentes=["ANFP"],
+            fuente_oficial=True,
+            timestamp_utc=cutoff - timedelta(days=15),
+            resumen="Suspensión antigua ya cumplida.",
+        )
+        ev_baja_vieja = NewsEvent(
+            categoria=CategoriaEvento.BAJA_FISICA,
+            equipo="Colo-Colo",
+            jugador="Maximiliano Falcón",
+            p_ausencia=1.0,
+            fuentes=["AlAireLibre", "Emol Deportes"],
+            timestamp_utc=cutoff - timedelta(days=20),
+            resumen="Lesión antigua ya recuperada.",
+        )
+        # Duda física reciente (2 días < 5 días) -> vigente
+        ev_duda_reciente = NewsEvent(
+            categoria=CategoriaEvento.DUDA_FISICA,
+            equipo="Colo-Colo",
+            jugador="Javier Correa",
+            p_ausencia=0.5,
+            fuentes=["AlAireLibre", "En Cancha"],
+            timestamp_utc=cutoff - timedelta(days=2),
+            resumen="Molestia reciente antes de la fecha.",
+        )
+
+        ausencias, cubiertos = construir_ausencias_desde_eventos(
+            equipo="Colo-Colo",
+            plantel=plantel,
+            eventos=[ev_susp_vieja, ev_baja_vieja, ev_duda_reciente],
+            cutoff_ts=cutoff,
+        )
+        assert [a.jugador for a in ausencias] == ["Javier Correa"]
+        assert cubiertos == [ev_duda_reciente]
+
+    def test_t45m_usa_reemplazo_real_de_planilla_confirmada(self) -> None:
+        cutoff = datetime(2026, 4, 11, 19, 15, tzinfo=UTC)
+        titular = PerfilJugadorXI(
+            jugador="Javier Correa",
+            equipo="Colo-Colo",
+            valor_of=0.22,
+            valor_def=0.04,
+            reemplazo_valor_of=0.10,
+            reemplazo_valor_def=0.04,
+            es_titular_habitual=True,
+            athlete_id="F1",
+            posicion="F",
+        )
+        suplente_fuerte = PerfilJugadorXI(
+            jugador="Salomón Rodríguez",
+            equipo="Colo-Colo",
+            valor_of=0.18,
+            valor_def=0.04,
+            reemplazo_valor_of=0.10,
+            reemplazo_valor_def=0.04,
+            es_titular_habitual=False,
+            athlete_id="F2",
+            posicion="F",
+        )
+        suplente_juvenil = PerfilJugadorXI(
+            jugador="Juvenil Delantero",
+            equipo="Colo-Colo",
+            valor_of=0.06,
+            valor_def=0.03,
+            reemplazo_valor_of=0.10,
+            reemplazo_valor_def=0.04,
+            es_titular_habitual=False,
+            athlete_id="F3",
+            posicion="F",
+        )
+        plantel = [titular, suplente_fuerte, suplente_juvenil]
+
+        aus_fuerte, _ = construir_ausencias_desde_eventos(
+            equipo="Colo-Colo",
+            plantel=plantel,
+            cutoff_ts=cutoff,
+            planilla_confirmada=["Salomón Rodríguez"],
+            planilla_confirmada_ids=["F2"],
+        )
+        aus_juvenil, _ = construir_ausencias_desde_eventos(
+            equipo="Colo-Colo",
+            plantel=plantel,
+            cutoff_ts=cutoff,
+            planilla_confirmada=["Juvenil Delantero"],
+            planilla_confirmada_ids=["F3"],
+        )
+
+        d_fuerte, _ = calcular_delta_xi(aus_fuerte)
+        d_juvenil, _ = calcular_delta_xi(aus_juvenil)
+        assert math.isclose(d_fuerte, -(0.22 - 0.18), abs_tol=1e-12)
+        assert math.isclose(d_juvenil, -(0.22 - 0.06), abs_tol=1e-12)
+        assert d_juvenil < d_fuerte

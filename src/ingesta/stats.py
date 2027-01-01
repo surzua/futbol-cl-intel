@@ -291,6 +291,7 @@ class RegistroPartido:
             home_xg=self.home_xg if home_xg_override is None else home_xg_override,
             away_xg=self.away_xg if away_xg_override is None else away_xg_override,
             estadio=self.estadio,
+            season=self.season,
         )
 
     def a_dict(self) -> dict[str, Any]:

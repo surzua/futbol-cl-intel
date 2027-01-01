@@ -38,6 +38,12 @@ class MatchSnapshot(BaseModel):
     )
     lambda_h_base: float = Field(gt=0.0, description="Tasa base de goles esperados del local.")
     lambda_a_base: float = Field(gt=0.0, description="Tasa base de goles esperados de la visita.")
+    rho: float = Field(
+        default=0.0,
+        ge=-0.99,
+        le=0.99,
+        description="Parámetro de correlación Dixon-Coles congelado con el snapshot.",
+    )
     delta_xi_h_of: float = Field(
         default=0.0,
         description="Impacto ofensivo de ausencias/rotaciones en el XI local (δ_XI,H^of).",

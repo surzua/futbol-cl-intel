@@ -304,3 +304,130 @@ class TestAjusteYPrediccionDixonColes:
                 away_goals=0,
                 home_xg=-0.2,
             )
+
+    def test_gradiente_con_prior_ascendido_y_l2_locales_separado(self) -> None:
+        partidos = _generar_liga_sintetica(seed=13, n_vueltas=2)
+        modelo = DixonColesModel(
+            xi=0.002,
+            l2_reg=2.5,
+            l2_reg_locales=8.0,
+            usar_factores_locales=True,
+            prior_ascendido=-0.15,
+        )
+
+        equipos = sorted({p.home_team for p in partidos} | {p.away_team for p in partidos})
+        idx = {e: i for i, e in enumerate(equipos)}
+        n_eq = len(equipos)
+        h_idx = np.array([idx[p.home_team] for p in partidos], dtype=np.int64)
+        a_idx = np.array([idx[p.away_team] for p in partidos], dtype=np.int64)
+        x_g = np.array([p.home_goals for p in partidos], dtype=np.int64)
+        y_g = np.array([p.away_goals for p in partidos], dtype=np.int64)
+        weights = np.linspace(0.4, 1.0, len(partidos), dtype=np.float64)
+        alt_mask = np.array([1.0 if p.home_team == "Cobresal" else 0.0 for p in partidos])
+        sint_mask = np.array([1.0 if p.home_team == "Audax Italiano" else 0.0 for p in partidos])
+        att_prior = np.array([-0.15 if i == 0 else 0.0 for i in range(n_eq)], dtype=np.float64)
+        def_prior = np.array([-0.15 if i == 0 else 0.0 for i in range(n_eq)], dtype=np.float64)
+
+        rng = np.random.default_rng(77)
+        params = rng.normal(0.0, 0.12, size=5 + 2 * (n_eq - 1))
+        params[2] = -0.04
+
+        kwargs = {
+            "n_equipos": n_eq,
+            "h_idx": h_idx,
+            "a_idx": a_idx,
+            "x_goals": x_g,
+            "y_goals": y_g,
+            "weights": weights,
+            "alt_mask": alt_mask,
+            "sint_mask": sint_mask,
+            "m_00": (x_g == 0) & (y_g == 0),
+            "m_10": (x_g == 1) & (y_g == 0),
+            "m_01": (x_g == 0) & (y_g == 1),
+            "m_11": (x_g == 1) & (y_g == 1),
+            "att_prior": att_prior,
+            "def_prior": def_prior,
+        }
+        _, grad_analitico = modelo._objetivo_y_gradiente(params, **kwargs)
+        eps = 1e-6
+        grad_num = np.zeros_like(params)
+        for i in range(len(params)):
+            p_p = params.copy()
+            p_m = params.copy()
+            p_p[i] += eps
+            p_m[i] -= eps
+            grad_num[i] = (
+                modelo._objetivo_y_gradiente(p_p, **kwargs)[0]
+                - modelo._objetivo_y_gradiente(p_m, **kwargs)[0]
+            ) / (2.0 * eps)
+
+        assert np.allclose(grad_analitico, grad_num, rtol=1e-5, atol=1e-6)
+
+    def test_prior_ascendido_y_descuento_inter_temporada(self) -> None:
+        # Temporada 2025: 4 clubes establecidos; 2026: entra club recién ascendido (2 empates 1-1)
+        partidos = _generar_liga_sintetica(seed=21, n_vueltas=3)
+        temp_2025 = [
+            PartidoHistorico(
+                fecha=date(2025, 3, 1) + timedelta(days=i),
+                home_team=p.home_team,
+                away_team=p.away_team,
+                home_goals=p.home_goals,
+                away_goals=p.away_goals,
+                season=2025,
+            )
+            for i, p in enumerate(partidos)
+        ]
+        temp_2026 = [
+            PartidoHistorico(
+                fecha=date(2026, 2, 1),
+                home_team="Deportes Limache",
+                away_team="Everton",
+                home_goals=1,
+                away_goals=1,
+                season=2026,
+            ),
+            PartidoHistorico(
+                fecha=date(2026, 2, 8),
+                home_team="Huachipato",
+                away_team="Deportes Limache",
+                home_goals=1,
+                away_goals=1,
+                season=2026,
+            ),
+        ]
+        todos = temp_2025 + temp_2026
+
+        m_sin_prior = DixonColesModel(
+            xi=0.0,
+            l2_reg=4.0,
+            prior_ascendido=0.0,
+            descuento_inter_temporada=1.0,
+        ).fit(todos, temporada_referencia=2026)
+        m_con_prior = DixonColesModel(
+            xi=0.0,
+            l2_reg=4.0,
+            prior_ascendido=-0.20,
+            descuento_inter_temporada=0.70,
+        ).fit(todos, temporada_referencia=2026)
+
+        assert m_con_prior.ataque["Deportes Limache"] < m_sin_prior.ataque["Deportes Limache"]
+        assert m_con_prior.defensa["Deportes Limache"] < m_sin_prior.defensa["Deportes Limache"]
+
+        # Un ascendido aún sin partidos en 2026 usa el prior negativo en fallback
+        pred_no_visto = m_con_prior.predict_rates(
+            "San Luis de Quillota",
+            "Colo-Colo",
+            fallback_promedio=True,
+        )
+        pred_sin_prior = m_sin_prior.predict_rates(
+            "San Luis de Quillota",
+            "Colo-Colo",
+            fallback_promedio=True,
+        )
+        assert pred_no_visto.lambda_h_base < pred_sin_prior.lambda_h_base
+        assert pred_no_visto.lambda_a_base > pred_sin_prior.lambda_a_base
+
+        with pytest.raises(ValueError, match="descuento_inter_temporada"):
+            DixonColesModel(descuento_inter_temporada=0.0)
+        with pytest.raises(ValueError, match="prior_ascendido"):
+            DixonColesModel(prior_ascendido=-3.0)

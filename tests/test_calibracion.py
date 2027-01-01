@@ -214,12 +214,18 @@ class TestAblacionMultimodal:
             "baseline",
             "T-24h",
             "T-45m",
+            "solo_delta_xi",
+            "solo_s_news",
             "mercado_devig_potencia",
             "mercado_devig_proporcional",
             "uniforme_1x2",
             "ΔLL (T-45m vs Mercado devig potencia)",
         ):
             assert etiqueta in tabla
+        assert ablacion.metricas_solo_delta_xi is not None
+        assert ablacion.metricas_solo_s_news is not None
+        assert ablacion.delta_ll_solo_delta_xi_vs_base is not None
+        assert ablacion.delta_ll_solo_s_news_vs_base is not None
 
     def test_construir_registros_empareja_snapshots_y_cuota_de_cierre_t45m(
         self,
@@ -384,3 +390,51 @@ class TestAblacionMultimodal:
         )
         tabla = formatear_reporte_ablacion_multimodal(abl)
         assert f"{abl.delta_ll_mercado_potencia_vs_base:+.4f}" in tabla
+
+    def test_construir_registros_filtra_reprogramados_y_hereda_rho_del_snapshot(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        kickoff_original = datetime(2026, 8, 1, 20, 0, tzinfo=UTC)
+        kickoff_reprogramado = kickoff_original + timedelta(days=10)
+        store = TemporalFeatureStore(tmp_path / "snapshots")
+
+        # Snapshot T-24h quedó congelado para la fecha suspendida (10 días antes -> desfasado)
+        store.save_snapshot(
+            MatchSnapshot(
+                match_id="ESPN-CHI1-2026-9901",
+                horizonte=HorizonteSnapshot.T_24H,
+                cutoff_ts=kickoff_original - timedelta(hours=20),
+                kickoff_ts=kickoff_original,
+                lambda_h_base=1.5,
+                lambda_a_base=1.1,
+                rho=0.07,
+            )
+        )
+        # Snapshot T-45m sí corresponde a la fecha reprogramada real y trae rho autocontenido
+        store.save_snapshot(
+            MatchSnapshot(
+                match_id="ESPN-CHI1-2026-9901",
+                horizonte=HorizonteSnapshot.T_45M,
+                cutoff_ts=kickoff_reprogramado - timedelta(minutes=45),
+                kickoff_ts=kickoff_reprogramado,
+                lambda_h_base=1.5,
+                lambda_a_base=1.1,
+                rho=0.09,
+            )
+        )
+        partido = RegistroPartido(
+            match_id="ESPN-CHI1-2026-9901",
+            season=2026,
+            fecha_utc=kickoff_reprogramado,
+            home_team="Colo-Colo",
+            away_team="Cobresal",
+            home_goals=2,
+            away_goals=0,
+        )
+
+        registros = construir_registros_evaluacion_multimodal([partido], store)
+        assert len(registros) == 1
+        assert registros[0].snapshot_t24h is None
+        assert registros[0].snapshot_t45m is not None
+        assert math.isclose(registros[0].rho, 0.09, abs_tol=1e-12)

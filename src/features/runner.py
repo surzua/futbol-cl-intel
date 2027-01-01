@@ -51,7 +51,15 @@ from ingesta.stats import (
     ShadowDataConnector,
 )
 from modelo.ajuste import GAMMA_DEFAULT, KAPPA_DEFAULT, TAU_DEFAULT
-from modelo.dixon_coles import L2_REG_DEFAULT, XI_DEFAULT, DixonColesModel
+from modelo.dixon_coles import (
+    DESCUENTO_INTER_TEMPORADA_DEFAULT,
+    L2_REG_LOCALES_DEFAULT,
+    L2_REG_XG_DEFAULT,
+    PESO_XG_PROD_DEFAULT,
+    PRIOR_ASCENDIDO_DEFAULT,
+    XI_XG_DEFAULT,
+    DixonColesModel,
+)
 from noticias.schemas import NewsEvent
 
 logger = logging.getLogger(__name__)
@@ -457,11 +465,14 @@ def ejecutar_ciclo_shadow(
     ventanas: VentanasShadow | None = None,
     planteles_por_equipo: Mapping[str, Sequence[PerfilJugadorXI]] | None = None,
     squads_path: Path | None = None,
-    xi: float = XI_DEFAULT,
-    l2_reg: float = L2_REG_DEFAULT,
-    usar_factores_locales: bool = False,
-    peso_xg: float = 0.0,
-    usar_xg_proxy_tiros: bool = False,
+    xi: float = XI_XG_DEFAULT,
+    l2_reg: float = L2_REG_XG_DEFAULT,
+    l2_reg_locales: float | None = L2_REG_LOCALES_DEFAULT,
+    usar_factores_locales: bool = True,
+    peso_xg: float = PESO_XG_PROD_DEFAULT,
+    usar_xg_proxy_tiros: bool = True,
+    prior_ascendido: float = PRIOR_ASCENDIDO_DEFAULT,
+    descuento_inter_temporada: float = DESCUENTO_INTER_TEMPORADA_DEFAULT,
     alpha_xi: float = 1.0,
     tau: float = TAU_DEFAULT,
     kappa: float = KAPPA_DEFAULT,
@@ -574,12 +585,20 @@ def ejecutar_ciclo_shadow(
             train_matches = [est_xg.a_partido_historico(r) for r in historico]
         else:
             train_matches = [r.a_partido_historico() for r in historico]
+        temp_ref = fixtures[0].season if fixtures else ref_utc.year
         modelo = DixonColesModel(
             xi=xi,
             l2_reg=l2_reg,
+            l2_reg_locales=l2_reg_locales,
             usar_factores_locales=usar_factores_locales,
             peso_xg=peso_xg,
-        ).fit(train_matches, fecha_referencia=ref_utc)
+            prior_ascendido=prior_ascendido,
+            descuento_inter_temporada=descuento_inter_temporada,
+        ).fit(
+            train_matches,
+            fecha_referencia=ref_utc,
+            temporada_referencia=temp_ref,
+        )
         modelo_entrenado = True
 
     if planteles_por_equipo is not None:
@@ -912,20 +931,57 @@ def _construir_parser_cli() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--xi",
+        type=float,
+        default=XI_XG_DEFAULT,
+        help=f"Decaimiento temporal diario de Dixon-Coles (default: {XI_XG_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--l2-reg",
+        type=float,
+        default=L2_REG_XG_DEFAULT,
+        help=f"Regularización L2 para ratings de equipo (default: {L2_REG_XG_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--l2-reg-locales",
+        type=float,
+        default=L2_REG_LOCALES_DEFAULT,
+        help=f"Regularización L2 para factores de estadio (default: {L2_REG_LOCALES_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--prior-ascendido",
+        type=float,
+        default=PRIOR_ASCENDIDO_DEFAULT,
+        help=f"Prior log-rate para recién ascendidos (default: {PRIOR_ASCENDIDO_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--descuento-inter-temporada",
+        type=float,
+        default=DESCUENTO_INTER_TEMPORADA_DEFAULT,
+        help=(
+            "Descuento multiplicativo por salto de temporada en (0, 1] "
+            f"(default: {DESCUENTO_INTER_TEMPORADA_DEFAULT})."
+        ),
+    )
+    parser.add_argument(
         "--usar-factores-locales",
-        action="store_true",
-        help="Activa covariables de altura y pasto sintético en Dixon-Coles.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Activa covariables de altura y pasto sintético en Dixon-Coles (default: True).",
     )
     parser.add_argument(
         "--peso-xg",
         type=float,
-        default=0.0,
-        help="Peso de mezcla [0, 1] para xG/xGA en Dixon-Coles (default: 0.0 = solo goles).",
+        default=PESO_XG_PROD_DEFAULT,
+        help=(
+            f"Peso de mezcla [0, 1] para xG/xGA en Dixon-Coles (default: {PESO_XG_PROD_DEFAULT})."
+        ),
     )
     parser.add_argument(
         "--usar-xg-proxy-tiros",
-        action="store_true",
-        help="Estima proxy de xG desde tiros ESPN en muestra si falta xG oficial.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Estima proxy de xG desde tiros ESPN en muestra si falta xG oficial (default: True).",
     )
     parser.add_argument(
         "--always-train",
@@ -980,9 +1036,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         odds_path=None if args.skip_odds else args.odds_out,
         temporadas_entrenamiento=args.seasons,
         ventanas=ventanas,
+        xi=args.xi,
+        l2_reg=args.l2_reg,
+        l2_reg_locales=args.l2_reg_locales,
         usar_factores_locales=args.usar_factores_locales,
         peso_xg=args.peso_xg,
         usar_xg_proxy_tiros=args.usar_xg_proxy_tiros,
+        prior_ascendido=args.prior_ascendido,
+        descuento_inter_temporada=args.descuento_inter_temporada,
         entrenar_siempre=args.always_train,
         dry_run=args.dry_run,
     )

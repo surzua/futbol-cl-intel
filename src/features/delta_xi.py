@@ -13,9 +13,9 @@ Soporta ambos horizontes discretos:
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from ingesta.catalogo import buscar_equipo
 from noticias.deduplicador import jugadores_coinciden
@@ -28,6 +28,16 @@ _CATEGORIAS_AUSENCIA_JUGADOR: frozenset[CategoriaEvento] = frozenset(
         CategoriaEvento.SUSPENSION,
     }
 )
+
+# Ventanas máximas de vigencia por categoría para evitar ausencias perpetuas en T-24h.
+VENTANA_AUSENCIA_HORAS_DEFAULT: dict[CategoriaEvento, float] = {
+    CategoriaEvento.DUDA_FISICA: 120.0,  # 5 días
+    CategoriaEvento.SUSPENSION: 168.0,  # 7 días
+    CategoriaEvento.BAJA_FISICA: 240.0,  # 10 días
+}
+
+_DELTA_REEMPLAZO_REAL_MIN: float = -0.12
+_DELTA_REEMPLAZO_REAL_MAX: float = 0.20
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +177,39 @@ def calcular_delta_xi(ausencias: Sequence[AusenciaXI]) -> tuple[float, float]:
     return (delta_of, delta_def)
 
 
+def _jugador_en_planilla(
+    perfil: PerfilJugadorXI,
+    planilla_nombres: Sequence[str],
+    ids_planilla: set[str],
+) -> bool:
+    en_planilla_id = (
+        perfil.athlete_id is not None and bool(ids_planilla) and perfil.athlete_id in ids_planilla
+    )
+    if en_planilla_id:
+        return True
+    return any(jugadores_coinciden(perfil.jugador, nombre_xi) for nombre_xi in planilla_nombres)
+
+
+def _acotar_valor_reemplazo(valor_titular: float, valor_reemplazo: float) -> float:
+    delta = valor_titular - valor_reemplazo
+    delta_acotado = min(max(delta, _DELTA_REEMPLAZO_REAL_MIN), _DELTA_REEMPLAZO_REAL_MAX)
+    return max(0.0, valor_titular - delta_acotado)
+
+
+def _emparejar_reemplazo_real(
+    titular: PerfilJugadorXI,
+    suplentes_disponibles: list[PerfilJugadorXI],
+) -> PerfilJugadorXI | None:
+    """Empareja 1-a-1 un titular ausente con un suplente confirmado en planilla."""
+    if not suplentes_disponibles:
+        return None
+    if titular.posicion is not None:
+        for idx, sup in enumerate(suplentes_disponibles):
+            if sup.posicion == titular.posicion:
+                return suplentes_disponibles.pop(idx)
+    return suplentes_disponibles.pop(0)
+
+
 def construir_ausencias_desde_eventos(
     *,
     equipo: str,
@@ -177,6 +220,8 @@ def construir_ausencias_desde_eventos(
     planilla_confirmada_ids: Sequence[str] | None = None,
     solo_confirmados: bool = True,
     strict_cutoff: bool = True,
+    ventanas_expiracion_horas: Mapping[CategoriaEvento, float] | None = None,
+    usar_reemplazo_real_planilla: bool = True,
 ) -> tuple[list[AusenciaXI], list[NewsEvent]]:
     """Mapea noticias o planilla oficial al listado de `AusenciaXI` del club.
 
@@ -188,17 +233,18 @@ def construir_ausencias_desde_eventos(
           incertidumbre a `p_ausencia ∈ {0.0, 1.0}`: todo titular habitual ausente de
           la planilla confirmada entra con `p_ausencia = 1.0`. Si además se entregan
           `planilla_confirmada_ids` y el `PerfilJugadorXI` posee `athlete_id`, cruza
-          primero por ID exacto antes de recurrir al matching por nombre.
+          primero por ID exacto antes de recurrir al matching por nombre. Cuando
+          `usar_reemplazo_real_planilla=True`, usa el perfil real del suplente que
+          ingresó en la planilla confirmada (priorizando misma posición) y cae al
+          reemplazo esperado promedio si el reemplazante no figura en `plantel`.
         - Si `planilla_confirmada` es `None` (horizonte `T-24h`), toma el evento más
           reciente por titular habitual (en categorías `baja_fisica`, `duda_fisica` o
-          `suspension`), respetando `cutoff_ts` y el filtro anti-humo `solo_confirmados`.
+          `suspension`) dentro de la ventana de vigencia (`ventanas_expiracion_horas`),
+          respetando `cutoff_ts` y el filtro anti-humo `solo_confirmados`.
     """
     equipo_canon = _canonicalizar_equipo(equipo)
-    titulares = [
-        p
-        for p in plantel
-        if p.es_titular_habitual and _canonicalizar_equipo(p.equipo) == equipo_canon
-    ]
+    plantel_club = [p for p in plantel if _canonicalizar_equipo(p.equipo) == equipo_canon]
+    titulares = [p for p in plantel_club if p.es_titular_habitual]
     if not titulares:
         return [], []
 
@@ -207,6 +253,12 @@ def construir_ausencias_desde_eventos(
         if cutoff_ts.tzinfo is None or cutoff_ts.utcoffset() is None:
             raise ValueError("cutoff_ts debe incluir zona horaria (UTC estricto).")
         cutoff_utc = cutoff_ts.astimezone(UTC)
+
+    ventanas_eff = (
+        VENTANA_AUSENCIA_HORAS_DEFAULT
+        if ventanas_expiracion_horas is None
+        else ventanas_expiracion_horas
+    )
 
     # Validar corte temporal y filtrar eventos del equipo en categorías de ausencia individual
     eventos_validos: list[NewsEvent] = []
@@ -225,6 +277,10 @@ def construir_ausencias_desde_eventos(
             continue
         if solo_confirmados and not ev.es_confirmado:
             continue
+        if cutoff_utc is not None and ev.categoria in ventanas_eff:
+            max_horas = float(ventanas_eff[ev.categoria])
+            if (cutoff_utc - ev.timestamp_utc) > timedelta(hours=max_horas):
+                continue
         eventos_validos.append(ev)
 
     eventos_validos.sort(key=lambda e: e.timestamp_utc)
@@ -234,25 +290,38 @@ def construir_ausencias_desde_eventos(
         ids_planilla = {
             str(aid).strip() for aid in (planilla_confirmada_ids or ()) if str(aid).strip()
         }
+        suplentes_ingresados: list[PerfilJugadorXI] = []
+        if usar_reemplazo_real_planilla:
+            suplentes_ingresados = [
+                p
+                for p in plantel_club
+                if not p.es_titular_habitual
+                and _jugador_en_planilla(p, planilla_confirmada, ids_planilla)
+            ]
+
         ausencias: list[AusenciaXI] = []
         for titular in titulares:
-            en_planilla_id = (
-                titular.athlete_id is not None
-                and bool(ids_planilla)
-                and titular.athlete_id in ids_planilla
-            )
-            en_planilla = en_planilla_id or any(
-                jugadores_coinciden(titular.jugador, nombre_xi) for nombre_xi in planilla_confirmada
-            )
-            if not en_planilla:
+            if not _jugador_en_planilla(titular, planilla_confirmada, ids_planilla):
+                rep_real = (
+                    _emparejar_reemplazo_real(titular, suplentes_ingresados)
+                    if usar_reemplazo_real_planilla
+                    else None
+                )
+                if rep_real is not None:
+                    rep_of = _acotar_valor_reemplazo(titular.valor_of, rep_real.valor_of)
+                    rep_def = _acotar_valor_reemplazo(titular.valor_def, rep_real.valor_def)
+                else:
+                    rep_of = titular.reemplazo_valor_of
+                    rep_def = titular.reemplazo_valor_def
+
                 ausencias.append(
                     AusenciaXI(
                         jugador=titular.jugador,
                         p_ausencia=1.0,
                         valor_titular_of=titular.valor_of,
-                        valor_reemplazo_of=titular.reemplazo_valor_of,
+                        valor_reemplazo_of=rep_of,
                         valor_titular_def=titular.valor_def,
-                        valor_reemplazo_def=titular.reemplazo_valor_def,
+                        valor_reemplazo_def=rep_def,
                     )
                 )
 

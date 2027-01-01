@@ -53,7 +53,7 @@ MIN_MINUTOS_TITULAR_DEFAULT: float = 90.0
 MIN_MINUTOS_MUESTRA_PRIOR: float = 180.0
 
 ESCALA_OF_LOG_LAMBDA: float = 0.22
-ESCALA_DEF_LOG_LAMBDA: float = 0.20
+ESCALA_DEF_LOG_LAMBDA: float = 0.50  # Calibrado para igualar dispersión de Δdef con Δof
 DELTA_JUGADOR_MIN: float = -0.08
 DELTA_JUGADOR_MAX: float = 0.18
 
@@ -411,6 +411,30 @@ def guardar_planteles_xi_json(
     return path
 
 
+def archivo_planteles_vigente(
+    path: Path,
+    *,
+    max_age_hours: float,
+    ahora_utc: datetime | None = None,
+) -> bool:
+    """Retorna True si `planteles_xi.json` existe y fue generado hace menos de `max_age_hours`."""
+    if max_age_hours <= 0.0 or not path.is_file():
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        ts_raw = raw.get("generated_at_utc") if isinstance(raw, Mapping) else None
+        if not isinstance(ts_raw, str) or not ts_raw.strip():
+            return False
+        generado = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if generado.tzinfo is None:
+            generado = generado.replace(tzinfo=UTC)
+        ref = (ahora_utc or datetime.now(UTC)).astimezone(UTC)
+        edad_horas = (ref - generado.astimezone(UTC)).total_seconds() / 3600.0
+        return 0.0 <= edad_horas < max_age_hours
+    except Exception:
+        return False
+
+
 def cargar_planteles_xi_json(path: Path) -> dict[str, tuple[PerfilJugadorXI, ...]]:
     """Carga `planteles_xi.json`; retorna diccionario vacío si el archivo no existe."""
     if not path.is_file():
@@ -554,6 +578,15 @@ def _construir_parser_cli() -> argparse.ArgumentParser:
         help="Permite reutilizar caché local para la temporada vigente (`--season`).",
     )
     parser.add_argument(
+        "--max-age-hours",
+        type=float,
+        default=0.0,
+        help=(
+            "Si `--output` ya existe y fue generado hace menos de N horas, omite el refresco "
+            "(default: 0 = refrescar siempre)."
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=20.0,
@@ -571,6 +604,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Punto de entrada CLI para `python -m features.planteles`."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     args = _construir_parser_cli().parse_args(argv)
+
+    if (
+        args.input_csv is None
+        and args.input_jsonl is None
+        and args.max_age_hours > 0.0
+        and archivo_planteles_vigente(args.output, max_age_hours=args.max_age_hours)
+    ):
+        planteles = cargar_planteles_xi_json(args.output)
+        n_equipos = len(planteles)
+        n_tit = sum(sum(1 for p in v if p.es_titular_habitual) for v in planteles.values())
+        print(
+            f"Planteles XI vigentes en {args.output} (< {args.max_age_hours:.1f}h; "
+            f"{n_equipos} clubes, {n_tit} titulares XI). Refresco omitido."
+        )
+        if args.stdout:
+            print()
+            print(formatear_resumen_planteles(planteles))
+        return 0
 
     if args.input_csv is not None:
         jugadores = cargar_estadisticas_jugadores_csv(args.input_csv, season_default=args.season)

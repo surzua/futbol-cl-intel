@@ -32,7 +32,16 @@ from ingesta.stats import (
     RegistroPartido,
     cargar_partidos_csv,
 )
-from modelo.dixon_coles import L2_REG_DEFAULT, XI_DEFAULT, DixonColesModel
+from modelo.dixon_coles import (
+    DESCUENTO_INTER_TEMPORADA_DEFAULT,
+    L2_REG_DEFAULT,
+    L2_REG_LOCALES_DEFAULT,
+    L2_REG_XG_DEFAULT,
+    PRIOR_ASCENDIDO_DEFAULT,
+    XI_DEFAULT,
+    XI_XG_DEFAULT,
+    DixonColesModel,
+)
 
 _PROBS_UNIFORME: tuple[float, float, float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
 
@@ -88,9 +97,12 @@ def ejecutar_walk_forward(
     reentrenar_cada_dias: int = 7,
     xi: float = XI_DEFAULT,
     l2_reg: float = L2_REG_DEFAULT,
+    l2_reg_locales: float | None = None,
     usar_factores_locales: bool = False,
     peso_xg: float = 0.0,
     usar_xg_proxy_tiros: bool = False,
+    prior_ascendido: float = 0.0,
+    descuento_inter_temporada: float = 1.0,
     max_goals: int = 10,
     nombre: str = "dixon_coles",
 ) -> ResultadoWalkForward:
@@ -152,9 +164,16 @@ def ejecutar_walk_forward(
                 modelo_actual = DixonColesModel(
                     xi=xi,
                     l2_reg=l2_reg,
+                    l2_reg_locales=l2_reg_locales,
                     usar_factores_locales=usar_factores_locales,
                     peso_xg=peso_xg,
-                ).fit(train_matches, fecha_referencia=corte_utc)
+                    prior_ascendido=prior_ascendido,
+                    descuento_inter_temporada=descuento_inter_temporada,
+                ).fit(
+                    train_matches,
+                    fecha_referencia=corte_utc,
+                    temporada_referencia=lote_dia[0].season,
+                )
                 ultimo_fit_dia = dia
                 n_reentrenamientos += 1
                 if n_entrenamiento_inicial == 0:
@@ -360,12 +379,15 @@ def ejecutar_ablacion_xg(
     *,
     pesos_xg: Sequence[float] = (0.0, 0.25, 0.50, 0.75, 1.0),
     usar_xg_proxy_tiros: bool = True,
-    usar_factores_locales: bool = False,
+    usar_factores_locales: bool = True,
     min_partidos_entrenamiento: int = 240,
     fecha_inicio_eval: date | datetime | None = None,
     reentrenar_cada_dias: int = 7,
-    xi: float = XI_DEFAULT,
-    l2_reg: float = L2_REG_DEFAULT,
+    xi: float = XI_XG_DEFAULT,
+    l2_reg: float = L2_REG_XG_DEFAULT,
+    l2_reg_locales: float = L2_REG_LOCALES_DEFAULT,
+    prior_ascendido: float = PRIOR_ASCENDIDO_DEFAULT,
+    descuento_inter_temporada: float = DESCUENTO_INTER_TEMPORADA_DEFAULT,
 ) -> dict[str, ResultadoWalkForward]:
     """Evalúa en *walk-forward* reemplazar o combinar goles con xG/xGA en `DixonColesModel`."""
     if not pesos_xg:
@@ -381,9 +403,12 @@ def ejecutar_ablacion_xg(
             reentrenar_cada_dias=reentrenar_cada_dias,
             xi=xi,
             l2_reg=l2_reg,
+            l2_reg_locales=l2_reg_locales,
             usar_factores_locales=usar_factores_locales,
             peso_xg=w,
             usar_xg_proxy_tiros=usar_xg_proxy_tiros,
+            prior_ascendido=prior_ascendido,
+            descuento_inter_temporada=descuento_inter_temporada,
             nombre=etiqueta,
         )
         resultados[etiqueta] = res
@@ -492,8 +517,36 @@ def _cli() -> None:
         default=7,
         help="Frecuencia de reentrenamiento en días calendario.",
     )
-    parser.add_argument("--xi", type=float, default=XI_DEFAULT, help="Decaimiento temporal diario.")
-    parser.add_argument("--l2", type=float, default=L2_REG_DEFAULT, help="Regularización L2.")
+    parser.add_argument(
+        "--xi",
+        type=float,
+        default=None,
+        help="Decaimiento temporal diario (default: 0.003 en goles, 0.0025 en --eval-xg).",
+    )
+    parser.add_argument(
+        "--l2",
+        type=float,
+        default=None,
+        help="Regularización L2 equipos (default: 8.0 en goles, 2.5 en --eval-xg).",
+    )
+    parser.add_argument(
+        "--l2-locales",
+        type=float,
+        default=L2_REG_LOCALES_DEFAULT,
+        help=f"Regularización L2 para factores de estadio (default: {L2_REG_LOCALES_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--prior-ascendido",
+        type=float,
+        default=None,
+        help="Prior log-rate para equipos recién ascendidos (default: 0.0 base, -0.15 --eval-xg).",
+    )
+    parser.add_argument(
+        "--descuento-inter-temporada",
+        type=float,
+        default=None,
+        help="Descuento por cambio de temporada en (0, 1] (default: 1.0 base, 0.75 --eval-xg).",
+    )
     parser.add_argument(
         "--eval-xg",
         action="store_true",
@@ -539,14 +592,26 @@ def _cli() -> None:
     )
 
     if args.eval_xg:
+        xi_eff = XI_XG_DEFAULT if args.xi is None else args.xi
+        l2_eff = L2_REG_XG_DEFAULT if args.l2 is None else args.l2
+        prom_eff = PRIOR_ASCENDIDO_DEFAULT if args.prior_ascendido is None else args.prior_ascendido
+        disc_eff = (
+            DESCUENTO_INTER_TEMPORADA_DEFAULT
+            if args.descuento_inter_temporada is None
+            else args.descuento_inter_temporada
+        )
         ablacion_xg = ejecutar_ablacion_xg(
             partidos,
             pesos_xg=args.pesos_xg,
             usar_xg_proxy_tiros=True,
+            usar_factores_locales=True,
             min_partidos_entrenamiento=args.min_train,
             reentrenar_cada_dias=args.retrain_days,
-            xi=args.xi,
-            l2_reg=args.l2,
+            xi=xi_eff,
+            l2_reg=l2_eff,
+            l2_reg_locales=args.l2_locales,
+            prior_ascendido=prom_eff,
+            descuento_inter_temporada=disc_eff,
         )
         print(formatear_reporte_walk_forward(list(ablacion_xg.values())))
         mejor = min(ablacion_xg.values(), key=lambda r: r.metricas_modelo.log_loss)
@@ -558,12 +623,14 @@ def _cli() -> None:
             )
         return
 
+    xi_base = XI_DEFAULT if args.xi is None else args.xi
+    l2_base = L2_REG_DEFAULT if args.l2 is None else args.l2
     ablacion = ejecutar_ablacion_baseline(
         partidos,
         min_partidos_entrenamiento=args.min_train,
         reentrenar_cada_dias=args.retrain_days,
-        xi=args.xi,
-        l2_reg=args.l2,
+        xi=xi_base,
+        l2_reg=l2_base,
     )
     resultados = list(ablacion.values())
     print(formatear_reporte_walk_forward(resultados))

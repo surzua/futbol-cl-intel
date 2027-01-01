@@ -42,6 +42,7 @@ class ResumenMetricas1X2:
     brier_score: float
     rps: float
     accuracy: float
+    ece: float = 0.0
 
 
 def resultado_desde_goles(home_goals: int, away_goals: int) -> Resultado1X2:
@@ -150,11 +151,49 @@ def rps_1x2(
     return float(np.mean(0.5 * np.sum((cdf_p - cdf_y) ** 2, axis=1)))
 
 
+def ece_1x2(
+    probs: Sequence[tuple[float, float, float]],
+    outcomes: Sequence[int],
+    *,
+    n_bins: int = 10,
+) -> float:
+    """Calcula el Expected Calibration Error (ECE) multiclase promediado en las 3 clases 1X2.
+
+    Mide la brecha absoluta ponderada entre probabilidad predicha y frecuencia empírica
+    observada por clase (Local, Empate, Visita), útil para detectar sub/sobre-confianza
+    o sesgos en probabilidad de empates.
+    """
+    if n_bins < 1:
+        raise ValueError(f"n_bins debe ser >= 1; recibido {n_bins}.")
+
+    p_arr, y_arr = _validar_entrada_1x2(probs, outcomes)
+    n_total = len(y_arr)
+    bordes = np.linspace(0.0, 1.0, n_bins + 1)
+
+    ece_por_clase: list[float] = []
+    for clase in range(3):
+        p_c = p_arr[:, clase]
+        y_c = (y_arr == clase).astype(np.float64)
+        ece_c = 0.0
+        for b in range(n_bins):
+            lo, hi = bordes[b], bordes[b + 1]
+            mask = (p_c >= lo) & (p_c <= hi if b == n_bins - 1 else p_c < hi)
+            cnt = int(np.sum(mask))
+            if cnt == 0:
+                continue
+            conf_media = float(np.mean(p_c[mask]))
+            freq_real = float(np.mean(y_c[mask]))
+            ece_c += (cnt / n_total) * abs(conf_media - freq_real)
+        ece_por_clase.append(ece_c)
+
+    return float(np.mean(ece_por_clase))
+
+
 def resumen_evaluacion_1x2(
     probs: Sequence[tuple[float, float, float]],
     outcomes: Sequence[int],
 ) -> ResumenMetricas1X2:
-    """Calcula Log-Loss, Brier Score, RPS y accuracy sobre un conjunto de predicciones 1X2."""
+    """Calcula Log-Loss, Brier Score, RPS, accuracy y ECE sobre predicciones 1X2."""
     p_arr, y_arr = _validar_entrada_1x2(probs, outcomes)
     pred_clases = np.argmax(p_arr, axis=1)
     accuracy = float(np.mean(pred_clases == y_arr))
@@ -164,6 +203,7 @@ def resumen_evaluacion_1x2(
         brier_score=brier_score_1x2(probs, outcomes),
         rps=rps_1x2(probs, outcomes),
         accuracy=accuracy,
+        ece=ece_1x2(probs, outcomes),
     )
 
 

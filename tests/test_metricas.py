@@ -9,6 +9,7 @@ from evaluacion.metricas import (
     Resultado1X2,
     brier_score_1x2,
     calcular_margen_cuotas,
+    ece_1x2,
     log_loss_1x2,
     remover_vig_1x2,
     resultado_desde_goles,
@@ -27,12 +28,17 @@ class TestMetricasProbabilisticas1X2:
         assert math.isclose(log_loss_1x2(probs_perf, outcomes), 0.0, abs_tol=1e-12)
         assert math.isclose(brier_score_1x2(probs_perf, outcomes), 0.0, abs_tol=1e-12)
         assert math.isclose(rps_1x2(probs_perf, outcomes), 0.0, abs_tol=1e-12)
+        assert math.isclose(ece_1x2(probs_perf, outcomes), 0.0, abs_tol=1e-12)
 
         unif = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
         probs_unif = [unif, unif, unif]
         assert math.isclose(log_loss_1x2(probs_unif, outcomes), math.log(3.0), rel_tol=1e-12)
         # Brier para (1/3, 1/3, 1/3): (2/3)^2 + (1/3)^2 + (1/3)^2 = 6/9 = 2/3
         assert math.isclose(brier_score_1x2(probs_unif, outcomes), 2.0 / 3.0, rel_tol=1e-12)
+        # Calibración perfecta sobre 3 resultados balanceados -> ECE = 0
+        assert math.isclose(ece_1x2(probs_unif, outcomes), 0.0, abs_tol=1e-12)
+        # Sobreconfianza extrema (predice 0.9 en clase equivocada) -> ECE alto
+        assert ece_1x2([(0.9, 0.05, 0.05)], [Resultado1X2.VISITA]) > 0.5
 
     def test_peor_prediccion_posible_acotada_en_log_loss_y_exacta_en_brier_rps(self) -> None:
         # Predice 100% Local pero gana Visita

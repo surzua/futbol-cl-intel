@@ -6,6 +6,7 @@ from pathlib import Path
 
 from features.planteles import (
     ConfigPlantelesXI,
+    archivo_planteles_vigente,
     cargar_planteles_xi_json,
     construir_perfiles_planteles,
     formatear_resumen_planteles,
@@ -267,6 +268,17 @@ class TestPipelinePlantelesXI:
         assert "Colo-Colo" in resumen
         assert "CC Estrella Gol" in resumen
 
+        # Vigencia del archivo JSON (para evitar refrescos redundantes en CI)
+        assert archivo_planteles_vigente(ruta_json, max_age_hours=24.0) is True
+        assert (
+            archivo_planteles_vigente(
+                ruta_json,
+                max_age_hours=24.0,
+                ahora_utc=datetime.now(UTC) + timedelta(hours=30),
+            )
+            is False
+        )
+
 
 class TestIntegracionDeltaXIEnShadowYRunner:
     """Valida activación real de δ_XI en T-24h, T-45m (con IDs) y `features.runner`."""
@@ -365,11 +377,12 @@ class TestIntegracionDeltaXIEnShadowYRunner:
         item = reporte.resultados[0]
         assert item.estado == EstadoAccionSnapshot.CONGELADO
         assert item.prediccion is not None
-        # Solo CC-F1 faltó en la planilla (p_ausencia=1.0), los otros 10 cruzaron por athlete_id
+        # Solo CC-F1 faltó y fue reemplazado en planilla por el suplente CC-F4
         estrella_cc = next(p for p in titulares_cc if p.athlete_id == "CC-F1")
+        suplente_f4 = next(p for p in planteles["Colo-Colo"] if p.athlete_id == "CC-F4")
         assert math.isclose(
             item.prediccion.delta_xi_h_of,
-            -estrella_cc.impacto_baja_of,
+            -(estrella_cc.valor_of - suplente_f4.valor_of),
             abs_tol=1e-4,
         )
         assert item.prediccion.delta_xi_a_of == 0.0

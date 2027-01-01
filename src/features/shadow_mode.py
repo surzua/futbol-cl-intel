@@ -180,6 +180,7 @@ def generar_y_congelar_snapshot(
         kickoff_ts=kickoff_utc,
         lambda_h_base=pred_base_rates.lambda_h_base,
         lambda_a_base=pred_base_rates.lambda_a_base,
+        rho=pred_base_rates.rho,
         eventos_h=ev_blandos_h,
         eventos_a=ev_blandos_a,
         delta_xi_h_of=delta_h_of,

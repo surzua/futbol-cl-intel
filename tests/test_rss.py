@@ -8,6 +8,8 @@ import pytest
 from ingesta.rss import (
     ArchivoNoticiasJSONL,
     RawNewsItem,
+    ResultadoCapturaRSS,
+    actualizar_salud_feeds,
     calcular_item_id,
     canonicalizar_url,
     detectar_clubes_en_texto,
@@ -94,6 +96,67 @@ class TestParserRSSYAtom:
 
         assert "Ñublense" in detectar_clubes_en_texto("Nublense sorprende en Chillan")
         assert detectar_clubes_en_texto("Resumen de tenis ATP y NBA") == ()
+
+    def test_desambigua_everton_inglaterra_y_descarta_promos_apuestas(self) -> None:
+        assert detectar_clubes_en_texto("Everton cae ante Liverpool en Premier League") == ()
+        assert detectar_clubes_en_texto(
+            "Everton de Viña del Mar recibe a Colo-Colo en Sausalito"
+        ) == (
+            "Colo-Colo",
+            "Everton",
+        )
+        assert (
+            detectar_clubes_en_texto("Código promocional Betano REDVIP válido en Chile con Everton")
+            == ()
+        )
+
+        rss_con_promo = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Feed</title>
+          <item>
+            <title>C\xc3\xb3digo promocional Tonybet REDVIP v\xc3\xa1lido en 2027</title>
+            <link>https://ejemplo.cl/promo-tonybet</link>
+            <description>Bono de bienvenida para apostar en Everton.</description>
+            <pubDate>Thu, 10 Apr 2026 14:30:00 +0000</pubDate>
+          </item>
+          <item>
+            <title>Cobresal suma una baja sensible antes del domingo</title>
+            <link>https://ejemplo.cl/cobresal-baja</link>
+            <description>El cuadro minero pierde a su delantero.</description>
+            <pubDate>Thu, 10 Apr 2026 15:00:00 +0000</pubDate>
+          </item>
+        </channel></rss>"""
+        items = parsear_feed_xml(rss_con_promo, source="RedGol")
+        assert len(items) == 1
+        assert items[0].url == "https://ejemplo.cl/cobresal-baja"
+
+    def test_salud_feeds_alerta_tras_fallos_consecutivos_y_se_resetea(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        health_path = tmp_path / "feed_health.json"
+        res_fallo = ResultadoCapturaRSS(
+            items=(),
+            conteo_por_fuente={"RedGol": 10, "AlAireLibre": 0},
+            errores_por_fuente={"AlAireLibre": "TimeoutError: timed out"},
+        )
+        _, alertas1 = actualizar_salud_feeds(res_fallo, state_path=health_path, umbral_alerta=2)
+        assert alertas1 == []
+        estado2, alertas2 = actualizar_salud_feeds(
+            res_fallo, state_path=health_path, umbral_alerta=2
+        )
+        assert len(alertas2) == 1
+        assert "AlAireLibre" in alertas2[0]
+        assert estado2["AlAireLibre"].fallos_consecutivos == 2
+
+        # Recuperación resetea el contador de fallos consecutivos
+        res_ok = ResultadoCapturaRSS(
+            items=(),
+            conteo_por_fuente={"RedGol": 10, "AlAireLibre": 8},
+            errores_por_fuente={},
+        )
+        estado3, alertas3 = actualizar_salud_feeds(res_ok, state_path=health_path, umbral_alerta=2)
+        assert alertas3 == []
+        assert estado3["AlAireLibre"].fallos_consecutivos == 0
 
 
 class TestArchivoNoticiasJSONL:

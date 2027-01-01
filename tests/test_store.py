@@ -127,12 +127,14 @@ class TestConstruirSnapshot:
             kickoff_ts=kickoff,
             lambda_h_base=1.50,
             lambda_a_base=1.10,
+            rho=0.08,
             eventos_h=[evento_confirmado],
             eventos_a=[rumor_una_fuente],
         )
 
         assert snap.s_news_h < 0.0
         assert snap.s_news_a == 0.0
+        assert snap.rho == 0.08
 
         # Evento posterior al cutoff dispara error de data leakage
         evento_futuro = NewsEvent(

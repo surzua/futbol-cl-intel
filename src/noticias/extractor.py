@@ -29,7 +29,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -315,6 +315,8 @@ class ResultadoExtraccionIncremental:
     errores_por_item: dict[str, str]
     eventos: tuple[NewsEvent, ...]
     uso_por_proveedor: dict[str, int] = field(default_factory=dict)
+    errores_por_proveedor: dict[str, int] = field(default_factory=dict)
+    proveedores_deshabilitados: tuple[str, ...] = ()
 
 
 def _normalizar_para_prefiltro(texto: str) -> str:
@@ -386,7 +388,11 @@ def es_articulo_relevante(
         return False
 
     texto = f"{articulo.title} {articulo.summary}"
-    clubes = articulo.clubes_detectados or detectar_clubes_en_texto(texto)
+    # Recalcular clubes desde texto si hay mención ambigua de Everton o falta etiqueta
+    if not articulo.clubes_detectados or articulo.clubes_detectados == ("Everton",):
+        clubes = detectar_clubes_en_texto(texto)
+    else:
+        clubes = articulo.clubes_detectados
     if not clubes:
         return False
     return bool(_KEYWORDS_SENAL_RE.search(_normalizar_para_prefiltro(texto)))
@@ -466,6 +472,17 @@ def _limpiar_json_crudo(raw_text: str) -> str:
     return limpio
 
 
+def _timestamp_efectivo_articulo(articulo: RawNewsItem) -> datetime:
+    """Retorna el instante anti-leakage en que el artículo fue efectivamente observable.
+
+    Usa `max(published_at_utc, fetched_at_utc)` cuando `fetched_at_utc` está presente para
+    impedir que artículos editados o capturados tarde se atribuyan a un instante previo.
+    """
+    if articulo.fetched_at_utc is not None:
+        return max(articulo.published_at_utc, articulo.fetched_at_utc)
+    return articulo.published_at_utc
+
+
 def parsear_respuesta_llm(
     raw_json: str,
     articulo: RawNewsItem,
@@ -475,6 +492,7 @@ def parsear_respuesta_llm(
     """Valida la salida JSON del LLM y la convierte a `list[NewsEvent]` anclados al artículo."""
     json_limpio = _limpiar_json_crudo(raw_json)
     respuesta = RespuestaExtraccionLLM.model_validate_json(json_limpio)
+    ts_efectivo = _timestamp_efectivo_articulo(articulo)
 
     eventos: list[NewsEvent] = []
     for item in respuesta.eventos:
@@ -494,7 +512,7 @@ def parsear_respuesta_llm(
                 p_ausencia=item.p_ausencia,
                 fuentes=[articulo.source],
                 fuente_oficial=item.fuente_oficial,
-                timestamp_utc=articulo.published_at_utc,
+                timestamp_utc=ts_efectivo,
                 resumen=item.resumen,
             )
         )
@@ -1085,10 +1103,25 @@ def ejecutar_extraccion_incremental(
         ids_nuevos_procesados += 1
 
     if eventos_nuevos or reset_state:
-        eventos_finales = deduplicar_eventos(
-            [*eventos_existentes, *eventos_nuevos],
-            ventana_horas=ventana_horas,
-        )
+        if eventos_nuevos and eventos_existentes and not reset_state:
+            # Deduplicar solo la ventana activa reciente (O(W^2) en vez de O(N^2) histórico)
+            min_ts_nuevo = min(ev.timestamp_utc for ev in eventos_nuevos)
+            limite_ventana = min_ts_nuevo - timedelta(hours=ventana_horas)
+            historicos = [ev for ev in eventos_existentes if ev.timestamp_utc < limite_ventana]
+            recientes = [ev for ev in eventos_existentes if ev.timestamp_utc >= limite_ventana]
+            fusionados_recientes = deduplicar_eventos(
+                [*recientes, *eventos_nuevos],
+                ventana_horas=ventana_horas,
+            )
+            eventos_finales = sorted(
+                [*historicos, *fusionados_recientes],
+                key=lambda e: (e.timestamp_utc, e.equipo, e.categoria.value),
+            )
+        else:
+            eventos_finales = deduplicar_eventos(
+                [*eventos_existentes, *eventos_nuevos],
+                ventana_horas=ventana_horas,
+            )
         archivo_eventos.guardar(eventos_finales)
     else:
         eventos_finales = eventos_existentes
@@ -1102,8 +1135,12 @@ def ejecutar_extraccion_incremental(
         archivo_estado.guardar(estado)
 
     uso_por_proveedor: dict[str, int] = {}
+    errores_por_proveedor: dict[str, int] = {}
+    proveedores_deshabilitados: tuple[str, ...] = ()
     if isinstance(cliente_activo, FallbackLLMClient):
         uso_por_proveedor = dict(cliente_activo.uso_por_proveedor)
+        errores_por_proveedor = dict(cliente_activo.errores_por_proveedor)
+        proveedores_deshabilitados = tuple(sorted(cliente_activo.proveedores_deshabilitados))
     elif cliente_activo is not None and llamadas_llm > 0:
         nombre_cli = str(getattr(cliente_activo, "nombre", type(cliente_activo).__name__))
         uso_por_proveedor = {nombre_cli: llamadas_llm}
@@ -1122,6 +1159,8 @@ def ejecutar_extraccion_incremental(
         errores_por_item=errores_por_item,
         eventos=tuple(eventos_finales),
         uso_por_proveedor=uso_por_proveedor,
+        errores_por_proveedor=errores_por_proveedor,
+        proveedores_deshabilitados=proveedores_deshabilitados,
     )
 
 
@@ -1231,6 +1270,14 @@ def _cli() -> None:
         detalle = ", ".join(f"{k}={v}" for k, v in res.uso_por_proveedor.items() if v > 0)
         if detalle:
             print(f"Distribución por proveedor: {detalle}")
+    if res.errores_por_proveedor:
+        detalle_err = ", ".join(f"{k}={v}" for k, v in res.errores_por_proveedor.items() if v > 0)
+        if detalle_err:
+            print(f"Errores por proveedor (fallback): {detalle_err}")
+    if res.proveedores_deshabilitados:
+        print(
+            f"Proveedores cortados (circuit breaker): {', '.join(res.proveedores_deshabilitados)}"
+        )
     if res.pendientes_por_limite:
         print(f"Candidatos diferidos por --max-llm-calls: {res.pendientes_por_limite}")
     if res.errores_por_item:
