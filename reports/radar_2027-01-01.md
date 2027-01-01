@@ -1,4 +1,4 @@
-# 📡 Radar de Inteligencia Deportiva — Primera División Chile (2027-01-01 04:01 UTC)
+# 📡 Radar de Inteligencia Deportiva — Primera División Chile (2027-01-01 05:01 UTC)
 
 > **Ventana de noticias:** últimas 168h · **Partidos con snapshot:** 0 · **Confirmados (`c_e = 1`):** 1 · **Rumores (`c_e = 0`):** 4
 
