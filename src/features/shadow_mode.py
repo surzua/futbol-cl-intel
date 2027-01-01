@@ -96,6 +96,8 @@ def generar_y_congelar_snapshot(
     plantel_a: Sequence[PerfilJugadorXI] = (),
     planilla_confirmada_h: Sequence[str] | None = None,
     planilla_confirmada_a: Sequence[str] | None = None,
+    planilla_confirmada_h_ids: Sequence[str] | None = None,
+    planilla_confirmada_a_ids: Sequence[str] | None = None,
     estadio: str | None = None,
     store: TemporalFeatureStore | None = None,
     evitar_doble_conteo_xi: bool = True,
@@ -146,6 +148,7 @@ def generar_y_congelar_snapshot(
         eventos=ev_h_todos,
         cutoff_ts=cutoff_utc,
         planilla_confirmada=planilla_confirmada_h,
+        planilla_confirmada_ids=planilla_confirmada_h_ids,
         strict_cutoff=strict_cutoff,
     )
     aus_a, cubiertos_a = construir_ausencias_desde_eventos(
@@ -154,6 +157,7 @@ def generar_y_congelar_snapshot(
         eventos=ev_a_todos,
         cutoff_ts=cutoff_utc,
         planilla_confirmada=planilla_confirmada_a,
+        planilla_confirmada_ids=planilla_confirmada_a_ids,
         strict_cutoff=strict_cutoff,
     )
 

@@ -8,11 +8,12 @@ import pytest
 
 from evaluacion.validacion import (
     ejecutar_ablacion_baseline,
+    ejecutar_ablacion_xg,
     ejecutar_walk_forward,
     formatear_reporte_walk_forward,
     seleccionar_hiperparametros_walk_forward,
 )
-from ingesta.stats import RegistroPartido
+from ingesta.stats import EstimadorXGPorTiros, RegistroPartido
 from modelo.ajuste import calcular_matriz_poisson
 
 
@@ -171,3 +172,42 @@ class TestWalkForward:
         assert all(
             sel.candidatos[i][2] <= sel.candidatos[i + 1][2] for i in range(len(sel.candidatos) - 1)
         )
+
+    def test_ablacion_xg_con_proxy_de_tiros_sin_leakage(self) -> None:
+        base = _generar_dataset_walk_forward(seed=31, n_vueltas=4, incluir_cuotas=False)
+        rng = np.random.default_rng(31)
+        con_tiros = [
+            RegistroPartido(
+                match_id=p.match_id,
+                season=p.season,
+                fecha_utc=p.fecha_utc,
+                home_team=p.home_team,
+                away_team=p.away_team,
+                home_goals=p.home_goals,
+                away_goals=p.away_goals,
+                home_shots=int(p.home_goals * 4 + rng.integers(3, 10)),
+                away_shots=int(p.away_goals * 4 + rng.integers(3, 10)),
+                home_shots_on_target=int(p.home_goals * 2 + rng.integers(1, 4)),
+                away_shots_on_target=int(p.away_goals * 2 + rng.integers(1, 4)),
+            )
+            for p in base
+        ]
+
+        est = EstimadorXGPorTiros.fit(con_tiros[:80])
+        assert est.peso_al_arco >= 0.0
+        assert est.peso_fuera_arco >= 0.0
+        assert est.n_observaciones == 160
+
+        ablacion_xg = ejecutar_ablacion_xg(
+            con_tiros,
+            pesos_xg=(0.0, 0.5, 1.0),
+            usar_xg_proxy_tiros=True,
+            min_partidos_entrenamiento=60,
+            reentrenar_cada_dias=21,
+        )
+        assert set(ablacion_xg.keys()) == {
+            "dixon_coles_goles",
+            "dixon_coles_xg_050",
+            "dixon_coles_xg_100",
+        }
+        assert all(r.metricas_modelo.n_partidos > 0 for r in ablacion_xg.values())

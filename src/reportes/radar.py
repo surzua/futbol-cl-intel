@@ -607,6 +607,7 @@ def renderizar_radar_markdown(boletin: BoletinRadar) -> str:
             lineas.append(
                 f"- **Señales:** `S_news = ({pred.s_news_h:+.3f}, {pred.s_news_a:+.3f})` · "
                 f"`δ_XI^of = ({pred.delta_xi_h_of:+.3f}, {pred.delta_xi_a_of:+.3f})` · "
+                f"`δ_XI^def = ({pred.delta_xi_h_def:+.3f}, {pred.delta_xi_a_def:+.3f})` · "
                 f"**Planillas confirmadas:** {planilla_txt}{cuotas_txt}"
             )
             lineas.append("")
@@ -812,7 +813,8 @@ def renderizar_radar_html(boletin: BoletinRadar) -> str:
                 f"<tbody>{''.join(filas)}</tbody></table>"
                 f'<p class="meta">Señales: <code>S_news=({pred.s_news_h:+.3f}, '
                 f"{pred.s_news_a:+.3f})</code> · <code>δ_XI^of=({pred.delta_xi_h_of:+.3f}, "
-                f"{pred.delta_xi_a_of:+.3f})</code> · Planillas: {planilla_html}"
+                f"{pred.delta_xi_a_of:+.3f})</code> · <code>δ_XI^def=({pred.delta_xi_h_def:+.3f}, "
+                f"{pred.delta_xi_a_def:+.3f})</code> · Planillas: {planilla_html}"
                 f"{cuotas_html}</p>"
                 f'<div class="grid-2">'
                 f"{_render_bloque_equipo_html(tarjeta.resumen_home)}"

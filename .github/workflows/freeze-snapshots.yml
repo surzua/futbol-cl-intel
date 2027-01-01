@@ -86,6 +86,20 @@ jobs:
             printf '# Shadow-mode data archive\n\nRama append-only generada automáticamente por los workflows de shadow mode.\n' > shadow_data/README.md
           fi
 
+      - name: Actualizar perfiles de planteles XI (δ_XI)
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+          INPUT_TIMEOUT: ${{ inputs.timeout || '20' }}
+        run: |
+          SQUADS_OUT="shadow_data/processed/planteles_xi.json"
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            SQUADS_OUT="data/processed/planteles_xi.json"
+          fi
+          uv run python -m features.planteles \
+            --output "$SQUADS_OUT" \
+            --cache-dir data/raw/espn \
+            --timeout "$INPUT_TIMEOUT" || echo "Aviso: no se pudo refrescar planteles_xi.json; se usará versión previa si existe."
+
       - name: Ejecutar orquestador de snapshots T-24h / T-45m
         id: run_freeze
         env:
@@ -98,8 +112,12 @@ jobs:
         run: |
           set -o pipefail
           EXTRA_ARGS=()
+          SQUADS_IN="shadow_data/processed/planteles_xi.json"
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             EXTRA_ARGS+=(--dry-run)
+            if [ -f "data/processed/planteles_xi.json" ]; then
+              SQUADS_IN="data/processed/planteles_xi.json"
+            fi
           fi
           if [ "$INPUT_ALWAYS_TRAIN" = "true" ]; then
             EXTRA_ARGS+=(--always-train)
@@ -113,6 +131,9 @@ jobs:
             --predictions-out shadow_data/processed/predicciones_shadow.jsonl \
             --odds-out shadow_data/processed/cuotas_shadow.jsonl \
             --events-input shadow_data/interim/eventos_deduplicados.jsonl \
+            --squads-input "$SQUADS_IN" \
+            --peso-xg 0.75 \
+            --usar-xg-proxy-tiros \
             --cache-dir data/raw/espn \
             --wait-lineup-until-minutes "$INPUT_WAIT_LINEUP" \
             --timeout "$INPUT_TIMEOUT" \

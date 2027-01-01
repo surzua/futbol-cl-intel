@@ -135,14 +135,25 @@ def jugadores_coinciden(jugador_a: str | None, jugador_b: str | None) -> bool:
             tok_unico = next(iter(set_b))
             return tok_unico in toks_a[1:] or len(toks_a) == 1
 
-    # Inicial + apellido ("a vidal" vs "arturo vidal")
-    if len(toks_a) >= 2 and len(toks_b) >= 2 and toks_a[-1] == toks_b[-1]:
+    # Inicial + apellido o nombre + primer apellido dentro de nombre compuesto
+    # (ej. "A. Vidal" vs "Arturo Vidal", "Arturo Vidal" vs "Arturo Erasmo Vidal Pardo",
+    # "Fernando de Paul" vs "F. de Paul")
+    if len(toks_a) >= 2 and len(toks_b) >= 2:
         ini_a, ini_b = toks_a[0], toks_b[0]
-        if ini_a[0] == ini_b[0] and (len(ini_a) == 1 or len(ini_b) == 1):
-            return True
-        # Mismo primer nombre y mismo apellido (ej. segundo nombre opcional)
-        if ini_a == ini_b:
-            return True
+        primer_nombre_coincide = ini_a == ini_b or (
+            ini_a[0] == ini_b[0] and (len(ini_a) == 1 or len(ini_b) == 1)
+        )
+        if primer_nombre_coincide:
+            if toks_a[-1] == toks_b[-1]:
+                return True
+            # Apellido principal del nombre más corto contenido en los apellidos del más largo
+            resto_a = [t for t in toks_a[1:] if len(t) >= 3]
+            resto_b = [t for t in toks_b[1:] if len(t) >= 3]
+            if resto_a and resto_b:
+                if len(resto_a) <= len(resto_b) and all(t in resto_b for t in resto_a):
+                    return True
+                if len(resto_b) < len(resto_a) and all(t in resto_a for t in resto_b):
+                    return True
 
     return False
 

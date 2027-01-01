@@ -178,3 +178,37 @@ class TestConstruirAusenciasDesdeEventosYPlanilla:
                 cutoff_ts=cutoff,
                 strict_cutoff=True,
             )
+
+    def test_modo_t45m_cruza_por_athlete_id_antes_que_nombre(self) -> None:
+        cutoff = datetime(2026, 4, 11, 19, 15, tzinfo=UTC)
+        plantel = [
+            PerfilJugadorXI(
+                jugador="Arturo Erasmo Vidal Pardo",
+                equipo="Colo-Colo",
+                valor_of=0.14,
+                valor_def=0.12,
+                reemplazo_valor_of=0.06,
+                reemplazo_valor_def=0.07,
+                athlete_id="44556",
+            ),
+            PerfilJugadorXI(
+                jugador="Javier Correa",
+                equipo="Colo-Colo",
+                valor_of=0.20,
+                valor_def=0.04,
+                reemplazo_valor_of=0.10,
+                reemplazo_valor_def=0.04,
+                athlete_id="77889",
+            ),
+        ]
+        # El nombre en planilla no coincide textualmente, pero el athlete_id sí confirma a Vidal
+        ausencias, _ = construir_ausencias_desde_eventos(
+            equipo="Colo-Colo",
+            plantel=plantel,
+            cutoff_ts=cutoff,
+            planilla_confirmada=["King Arturo"],
+            planilla_confirmada_ids=["44556"],
+        )
+        assert len(ausencias) == 1
+        assert ausencias[0].jugador == "Javier Correa"
+        assert ausencias[0].p_ausencia == 1.0

@@ -26,7 +26,12 @@ from ingesta.odds import (
     cargar_cuotas_jsonl,
     enriquecer_partidos_con_cuotas,
 )
-from ingesta.stats import ESPNChileConnector, RegistroPartido, cargar_partidos_csv
+from ingesta.stats import (
+    ESPNChileConnector,
+    EstimadorXGPorTiros,
+    RegistroPartido,
+    cargar_partidos_csv,
+)
 from modelo.dixon_coles import L2_REG_DEFAULT, XI_DEFAULT, DixonColesModel
 
 _PROBS_UNIFORME: tuple[float, float, float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
@@ -84,6 +89,8 @@ def ejecutar_walk_forward(
     xi: float = XI_DEFAULT,
     l2_reg: float = L2_REG_DEFAULT,
     usar_factores_locales: bool = False,
+    peso_xg: float = 0.0,
+    usar_xg_proxy_tiros: bool = False,
     max_goals: int = 10,
     nombre: str = "dixon_coles",
 ) -> ResultadoWalkForward:
@@ -136,11 +143,17 @@ def ejecutar_walk_forward(
                 or (dia - ultimo_fit_dia).days >= reentrenar_cada_dias
             )
             if necesita_reentrenar:
-                train_matches = [p.a_partido_historico() for p in historico_previo]
+                if usar_xg_proxy_tiros and peso_xg > 0.0:
+                    # Calibración estricta en muestra usando solo partidos pasados (cero leakage)
+                    est_xg = EstimadorXGPorTiros.fit(historico_previo)
+                    train_matches = [est_xg.a_partido_historico(p) for p in historico_previo]
+                else:
+                    train_matches = [p.a_partido_historico() for p in historico_previo]
                 modelo_actual = DixonColesModel(
                     xi=xi,
                     l2_reg=l2_reg,
                     usar_factores_locales=usar_factores_locales,
+                    peso_xg=peso_xg,
                 ).fit(train_matches, fecha_referencia=corte_utc)
                 ultimo_fit_dia = dia
                 n_reentrenamientos += 1
@@ -342,6 +355,41 @@ def ejecutar_ablacion_baseline(
     }
 
 
+def ejecutar_ablacion_xg(
+    partidos: Sequence[RegistroPartido],
+    *,
+    pesos_xg: Sequence[float] = (0.0, 0.25, 0.50, 0.75, 1.0),
+    usar_xg_proxy_tiros: bool = True,
+    usar_factores_locales: bool = False,
+    min_partidos_entrenamiento: int = 240,
+    fecha_inicio_eval: date | datetime | None = None,
+    reentrenar_cada_dias: int = 7,
+    xi: float = XI_DEFAULT,
+    l2_reg: float = L2_REG_DEFAULT,
+) -> dict[str, ResultadoWalkForward]:
+    """Evalúa en *walk-forward* reemplazar o combinar goles con xG/xGA en `DixonColesModel`."""
+    if not pesos_xg:
+        raise ValueError("pesos_xg debe contener al menos un valor en [0, 1].")
+
+    resultados: dict[str, ResultadoWalkForward] = {}
+    for w in pesos_xg:
+        etiqueta = "dixon_coles_goles" if w == 0.0 else f"dixon_coles_xg_{int(round(w * 100)):03d}"
+        res = ejecutar_walk_forward(
+            partidos,
+            min_partidos_entrenamiento=min_partidos_entrenamiento,
+            fecha_inicio_eval=fecha_inicio_eval,
+            reentrenar_cada_dias=reentrenar_cada_dias,
+            xi=xi,
+            l2_reg=l2_reg,
+            usar_factores_locales=usar_factores_locales,
+            peso_xg=w,
+            usar_xg_proxy_tiros=usar_xg_proxy_tiros,
+            nombre=etiqueta,
+        )
+        resultados[etiqueta] = res
+    return resultados
+
+
 def formatear_reporte_walk_forward(resultados: Sequence[ResultadoWalkForward]) -> str:
     """Genera una tabla resumen legible para consola o reportes Markdown."""
     lineas = [
@@ -446,6 +494,18 @@ def _cli() -> None:
     )
     parser.add_argument("--xi", type=float, default=XI_DEFAULT, help="Decaimiento temporal diario.")
     parser.add_argument("--l2", type=float, default=L2_REG_DEFAULT, help="Regularización L2.")
+    parser.add_argument(
+        "--eval-xg",
+        action="store_true",
+        help="Ejecuta ablación walk-forward combinando goles con xG/xGA (o proxy de tiros ESPN).",
+    )
+    parser.add_argument(
+        "--pesos-xg",
+        type=float,
+        nargs="+",
+        default=[0.0, 0.25, 0.50, 0.75, 1.0],
+        help="Grilla de pesos xG en [0, 1] para `--eval-xg`.",
+    )
     args = parser.parse_args()
 
     if args.csv is not None:
@@ -462,6 +522,42 @@ def _cli() -> None:
             partidos = enriquecer_partidos_con_cuotas(partidos, cuotas_hist)
 
     n_con_cuotas = sum(1 for p in partidos if p.cuotas_1x2 is not None)
+    n_con_xg = sum(1 for p in partidos if p.home_xg is not None and p.away_xg is not None)
+    n_con_tiros = sum(
+        1
+        for p in partidos
+        if p.home_shots is not None
+        and p.home_shots_on_target is not None
+        and p.away_shots is not None
+        and p.away_shots_on_target is not None
+    )
+    print(
+        f"Total partidos cargados: {len(partidos)} "
+        f"(cuotas 1X2: {n_con_cuotas}/{len(partidos)}, "
+        f"xG directo: {n_con_xg}/{len(partidos)}, "
+        f"tiros ESPN: {n_con_tiros}/{len(partidos)})"
+    )
+
+    if args.eval_xg:
+        ablacion_xg = ejecutar_ablacion_xg(
+            partidos,
+            pesos_xg=args.pesos_xg,
+            usar_xg_proxy_tiros=True,
+            min_partidos_entrenamiento=args.min_train,
+            reentrenar_cada_dias=args.retrain_days,
+            xi=args.xi,
+            l2_reg=args.l2,
+        )
+        print(formatear_reporte_walk_forward(list(ablacion_xg.values())))
+        mejor = min(ablacion_xg.values(), key=lambda r: r.metricas_modelo.log_loss)
+        print(f"\nDesglose por temporada (mejor modelo xG: {mejor.nombre}):")
+        for season, met in mejor.metricas_por_temporada.items():
+            print(
+                f"  {season}: N={met.n_partidos:3d} | Log-Loss={met.log_loss:.4f} | "
+                f"Brier={met.brier_score:.4f} | RPS={met.rps:.4f} | Acc={met.accuracy:.3f}"
+            )
+        return
+
     ablacion = ejecutar_ablacion_baseline(
         partidos,
         min_partidos_entrenamiento=args.min_train,
@@ -470,9 +566,6 @@ def _cli() -> None:
         l2_reg=args.l2,
     )
     resultados = list(ablacion.values())
-    print(
-        f"Total partidos cargados: {len(partidos)} (con cuotas 1X2: {n_con_cuotas}/{len(partidos)})"
-    )
     print(formatear_reporte_walk_forward(resultados))
     print("\nDesglose por temporada (dixon_coles_base):")
     for season, met in ablacion["dixon_coles_base"].metricas_por_temporada.items():

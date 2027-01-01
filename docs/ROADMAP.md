@@ -84,17 +84,17 @@ Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 
 ---
 
-### Fase 5 — Métricas individuales por jugador (`δ_XI`) y xG/xGA *(Prioridad media)*
+### Fase 5 — Métricas individuales por jugador (`δ_XI`) y xG/xGA *(✅ Completada)*
 
 **Objetivo:** activar el término cuantitativo $\delta_{\text{XI}}$ en producción (actualmente soportado en código, pendiente de alimentación real de planteles) y evaluar si incorporar xG/xGA mejora el baseline.
 
-* **Prerrequisitos:** evaluar cobertura y costo/límites de fuentes para Primera División de Chile (API-Football, FBref, FotMob/Sofascore o carga curada por temporada).
+* **Prerrequisitos:** evaluación de cobertura gratuita para Primera División de Chile resuelta con **ESPN (`site.api.espn.com` + `sports.core.api.espn.com`, sin API key)** para planteles/estadísticas individuales por 90 min y tiros por partido (99.9% cobertura 2022–2026), más soporte de importación CSV/JSONL para datos externos (FBref / API-Football / FootyStats).
 * **Tareas:**
-  * [ ] Implementar `fetch_player_stats` (conector que cumpla `StatsConnector`) con normalización robusta de nombres de jugadores y manejo de traspasos/ascensos.
-  * [ ] Construir el pipeline de generación de `PerfilJugadorXI` por club: identificación del XI habitual (por minutos/titularidades móviles), contribución ofensiva y defensiva regularizada por 90 min, y perfil del reemplazo esperado por posición.
-  * [ ] Conectar los perfiles generados al orquestador `generar_y_congelar_snapshot` (Fase 2) para que $\delta_{\text{XI}}$ opere tanto en `T-24h` (fraccionario) como en `T-45m` (binario con planilla confirmada).
-  * [ ] Evaluar en *walk-forward* si reemplazar o combinar goles con xG/xGA en `DixonColesModel` reduce el Log-Loss fuera de muestra.
-* **Criterio de terminado:** los snapshots congelados registran valores reales y auditables de `delta_xi_h_of`, `delta_xi_h_def`, `delta_xi_a_of`, `delta_xi_a_def` ante bajas confirmadas de titulares.
+  * [x] Implementar `fetch_player_stats` (`src/ingesta/jugadores.py` + `ESPNChileConnector.fetch_player_stats`, cumpliendo `StatsConnector`) con normalización robusta de nombres compuestos (`normalizar_nombre_jugador` / `jugadores_coinciden`), caché local por temporada y consolidación de traspasos/ascensos (`consolidar_planteles_temporada`).
+  * [x] Construir el pipeline de generación de `PerfilJugadorXI` por club (`src/features/planteles.py`, CLI `make build-squads`): identificación del XI habitual con cuotas posicionales mínimas (`1 G`, `>=3 D`, `>=2 M`, `>=1 F`), contracción empírica Bayesiana por 90 min en escala `ln(λ)` y perfil del reemplazo esperado por posición (`data/processed/planteles_xi.json`).
+  * [x] Conectar los perfiles generados al orquestador `generar_y_congelar_snapshot` / `features.runner` (y `.github/workflows/freeze-snapshots.yml`) para que $\delta_{\text{XI}}$ opere en `T-24h` (fraccionario) y `T-45m` (binario con planilla confirmada y cruce exacto por `athlete_id`), exponiendo `δ_XI^of` y `δ_XI^def` en `reportes.radar`.
+  * [x] Evaluar en *walk-forward* estricto (`2022–2026`, `make benchmark-xg`, 960 partidos fuera de muestra sin *leakage*) la mezcla de goles con xG/xGA (`DixonColesModel(..., peso_xg=...)` + `EstimadorXGPorTiros` calibrado en muestra): `peso_xg=0.75` reduce el Log-Loss de **`1.0369` → `1.0306`** (`-0.0063`), Brier `0.6228` → `0.6186`, RPS `0.2250` → `0.2229`, Accuracy `0.477` → `0.487` y recorta `ΔLL vs Mercado` de **`+0.0260` → `+0.0188`** (~28% menos brecha contra cuotas de cierre).
+* **Criterio de terminado:** los snapshots congelados registran valores reales y auditables de `delta_xi_h_of`, `delta_xi_h_def`, `delta_xi_a_of`, `delta_xi_a_def` ante bajas confirmadas de titulares, y el baseline xG-blended queda validado fuera de muestra y activado en el workflow de *shadow mode*.
 
 ---
 
@@ -123,12 +123,12 @@ make pull-shadow-all
 # 2. Verificar salud del repo y tests
 make check
 
-# 3. Enriquecer cuotas históricas 2022-2026 (si falta caché local) y correr benchmark vs mercado
-make backfill-odds
-make benchmark
+# 3. Construir/refrescar planteles XI (δ_XI) y correr benchmark con mezcla xG vs mercado
+make build-squads
+make benchmark-xg
 
 # 4. Generar el boletín pre-fecha en local (Markdown + HTML)
 make radar-report
 ```
 
-> **Siguiente paso recomendado:** opcionalmente configurar `THE_ODDS_API_KEY` en GitHub Secrets (si no se define, el workflow cae automáticamente a ESPN Core sin key), subir Fase 4 a `main` y avanzar a **Fase 5** (métricas individuales por jugador `δ_XI` y xG/xGA).
+> **Siguiente paso recomendado:** subir Fase 5 a `main`, verificar en vivo los primeros snapshots `T-24h` / `T-45m` con `δ_XI` y `peso_xg=0.75` al arrancar el torneo 2027, y avanzar a **Fase 6** (observabilidad continua de feeds RSS, auditoría de catálogo y calibración empírica L2 al superar $\ge 100$–$150$ partidos).

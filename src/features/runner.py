@@ -31,6 +31,7 @@ from pathlib import Path
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from features.delta_xi import PerfilJugadorXI
+from features.planteles import DEFAULT_SQUADS_PATH, cargar_planteles_xi_json
 from features.schemas import HorizonteSnapshot
 from features.shadow_mode import ResultadoShadowSnapshot, generar_y_congelar_snapshot
 from features.store import SnapshotYaExisteError, TemporalFeatureStore
@@ -44,6 +45,7 @@ from ingesta.odds import (
 from ingesta.stats import (
     AlineacionPartido,
     ESPNChileConnector,
+    EstimadorXGPorTiros,
     PartidoProgramado,
     RegistroPartido,
     ShadowDataConnector,
@@ -229,6 +231,7 @@ class ReporteShadowRunner:
     n_en_ventana: int
     modelo_entrenado: bool
     dry_run: bool
+    n_clubes_plantel_xi: int = 0
     resultados: tuple[ResultadoFixtureRunner, ...] = ()
     proximo_fixture: PartidoProgramado | None = None
 
@@ -453,9 +456,12 @@ def ejecutar_ciclo_shadow(
     temporadas_fixtures: Sequence[int] | None = None,
     ventanas: VentanasShadow | None = None,
     planteles_por_equipo: Mapping[str, Sequence[PerfilJugadorXI]] | None = None,
+    squads_path: Path | None = None,
     xi: float = XI_DEFAULT,
     l2_reg: float = L2_REG_DEFAULT,
     usar_factores_locales: bool = False,
+    peso_xg: float = 0.0,
+    usar_xg_proxy_tiros: bool = False,
     alpha_xi: float = 1.0,
     tau: float = TAU_DEFAULT,
     kappa: float = KAPPA_DEFAULT,
@@ -563,14 +569,25 @@ def ejecutar_ciclo_shadow(
                 f"Partidos históricos insuficientes para entrenar Dixon-Coles: "
                 f"{n_partidos_train} < mínimo requerido ({min_partidos_entrenamiento})."
             )
+        if usar_xg_proxy_tiros and peso_xg > 0.0:
+            est_xg = EstimadorXGPorTiros.fit(historico)
+            train_matches = [est_xg.a_partido_historico(r) for r in historico]
+        else:
+            train_matches = [r.a_partido_historico() for r in historico]
         modelo = DixonColesModel(
             xi=xi,
             l2_reg=l2_reg,
             usar_factores_locales=usar_factores_locales,
-        ).fit([r.a_partido_historico() for r in historico], fecha_referencia=ref_utc)
+            peso_xg=peso_xg,
+        ).fit(train_matches, fecha_referencia=ref_utc)
         modelo_entrenado = True
 
-    planteles = planteles_por_equipo or {}
+    if planteles_por_equipo is not None:
+        planteles: Mapping[str, Sequence[PerfilJugadorXI]] = planteles_por_equipo
+    elif squads_path is not None and squads_path.is_file():
+        planteles = cargar_planteles_xi_json(squads_path)
+    else:
+        planteles = {}
 
     cuotas_por_match: dict[str, CuotaPartido1X2] = {}
     if pendientes and odds_connector is not None:
@@ -590,6 +607,16 @@ def ejecutar_ciclo_shadow(
         assert modelo is not None
         plan_h = alineacion.planilla_home_o_none if alineacion is not None else None
         plan_a = alineacion.planilla_away_o_none if alineacion is not None else None
+        plan_h_ids = (
+            alineacion.ids_titulares_home
+            if alineacion is not None and alineacion.home_confirmada
+            else None
+        )
+        plan_a_ids = (
+            alineacion.ids_titulares_away
+            if alineacion is not None and alineacion.away_confirmada
+            else None
+        )
         cuota_partido: CuotaPartido1X2 | None = cuotas_por_match.get(fx.match_id)
         if cuota_partido is not None:
             cuota_partido = cuota_partido.con_contexto_shadow(
@@ -626,6 +653,8 @@ def ejecutar_ciclo_shadow(
                 plantel_a=planteles.get(fx.away_team, ()),
                 planilla_confirmada_h=plan_h,
                 planilla_confirmada_a=plan_a,
+                planilla_confirmada_h_ids=plan_h_ids,
+                planilla_confirmada_a_ids=plan_a_ids,
                 estadio=fx.estadio,
                 store=None if dry_run else store,
                 strict_cutoff=True,
@@ -705,6 +734,7 @@ def ejecutar_ciclo_shadow(
         n_en_ventana=len(candidatos),
         modelo_entrenado=modelo_entrenado,
         dry_run=dry_run,
+        n_clubes_plantel_xi=len(planteles),
         resultados=tuple(resultados),
         proximo_fixture=proximo,
     )
@@ -722,6 +752,7 @@ def formatear_reporte_runner(reporte: ReporteShadowRunner) -> str:
         f"Modo                     : {'dry-run' if reporte.dry_run else 'producción (shadow)'}",
         f"Temporadas entrenamiento : {list(reporte.temporadas_entrenamiento)}",
         f"Modelo Dixon-Coles       : {estado_modelo}",
+        f"Planteles XI cargados    : {reporte.n_clubes_plantel_xi} clubes",
         f"Eventos NewsEvent <= t   : {reporte.n_eventos_cargados}",
         f"Fixtures futuros ESPN    : {reporte.n_fixtures_programados}",
         f"En ventana T-24h / T-45m : {reporte.n_en_ventana}",
@@ -755,6 +786,10 @@ def formatear_reporte_runner(reporte: ReporteShadowRunner) -> str:
                 lineas.append(
                     f"{encabezado} | base=({p_base[0]:.3f},{p_base[1]:.3f},{p_base[2]:.3f}) "
                     f"adj=({p_adj[0]:.3f},{p_adj[1]:.3f},{p_adj[2]:.3f}) "
+                    f"δ_XI_of=({item.prediccion.delta_xi_h_of:+.3f},"
+                    f"{item.prediccion.delta_xi_a_of:+.3f}) "
+                    f"δ_XI_def=({item.prediccion.delta_xi_h_def:+.3f},"
+                    f"{item.prediccion.delta_xi_a_def:+.3f}) "
                     f"S_news=({item.prediccion.s_news_h:+.3f},{item.prediccion.s_news_a:+.3f}){extra}"
                 )
             else:
@@ -809,6 +844,20 @@ def _construir_parser_cli() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_EVENTS_PATH,
         help=f"Archivo JSONL de eventos deduplicados NewsEvent (default: {DEFAULT_EVENTS_PATH}).",
+    )
+    parser.add_argument(
+        "--squads-input",
+        type=Path,
+        default=DEFAULT_SQUADS_PATH,
+        help=(
+            "Archivo JSON de perfiles PerfilJugadorXI por club para activar δ_XI "
+            f"(default: {DEFAULT_SQUADS_PATH}, si existe)."
+        ),
+    )
+    parser.add_argument(
+        "--skip-squads",
+        action="store_true",
+        help="Omite la carga de perfiles PerfilJugadorXI (deja δ_XI en 0.0).",
     )
     parser.add_argument(
         "--cache-dir",
@@ -868,6 +917,17 @@ def _construir_parser_cli() -> argparse.ArgumentParser:
         help="Activa covariables de altura y pasto sintético en Dixon-Coles.",
     )
     parser.add_argument(
+        "--peso-xg",
+        type=float,
+        default=0.0,
+        help="Peso de mezcla [0, 1] para xG/xGA en Dixon-Coles (default: 0.0 = solo goles).",
+    )
+    parser.add_argument(
+        "--usar-xg-proxy-tiros",
+        action="store_true",
+        help="Estima proxy de xG desde tiros ESPN en muestra si falta xG oficial.",
+    )
+    parser.add_argument(
         "--always-train",
         action="store_true",
         help="Entrena Dixon-Coles incluso si no hay fixtures en ventana activa.",
@@ -914,12 +974,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         store=store,
         ahora_utc=ahora_utc,
         events_path=args.events_input,
+        squads_path=None if args.skip_squads else args.squads_input,
         predictions_path=args.predictions_out,
         odds_connector=odds_connector,
         odds_path=None if args.skip_odds else args.odds_out,
         temporadas_entrenamiento=args.seasons,
         ventanas=ventanas,
         usar_factores_locales=args.usar_factores_locales,
+        peso_xg=args.peso_xg,
+        usar_xg_proxy_tiros=args.usar_xg_proxy_tiros,
         entrenar_siempre=args.always_train,
         dry_run=args.dry_run,
     )

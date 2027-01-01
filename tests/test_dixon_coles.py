@@ -271,3 +271,36 @@ class TestAjusteYPrediccionDixonColes:
 
         dist = modelo.predict_poisson("Colo-Colo", "Huachipato")
         assert math.isclose(sum(dist.probs_1x2), 1.0, abs_tol=1e-12)
+
+    def test_mezcla_xg_en_dixon_coles_gradiente_y_ajuste(self) -> None:
+        base = _generar_liga_sintetica(seed=42, n_vueltas=6, home_adv=0.30, rho=-0.08)
+        con_xg = [
+            PartidoHistorico(
+                fecha=p.fecha,
+                home_team=p.home_team,
+                away_team=p.away_team,
+                home_goals=p.home_goals,
+                away_goals=p.away_goals,
+                home_xg=max(0.1, 0.7 * p.home_goals + 0.35),
+                away_xg=max(0.1, 0.7 * p.away_goals + 0.25),
+            )
+            for p in base
+        ]
+
+        modelo_xg = DixonColesModel(xi=0.002, l2_reg=2.0, peso_xg=0.75).fit(con_xg)
+        assert modelo_xg.converged_ is True
+        assert modelo_xg.n_partidos_con_xg == len(con_xg)
+        assert modelo_xg.ataque["Colo-Colo"] > modelo_xg.ataque["Huachipato"]
+        assert math.isfinite(modelo_xg.log_verosimilitud_)
+
+        with pytest.raises(ValueError, match="peso_xg"):
+            DixonColesModel(peso_xg=1.5)
+        with pytest.raises(ValueError, match="home_xg"):
+            PartidoHistorico(
+                fecha=date(2025, 3, 1),
+                home_team="Colo-Colo",
+                away_team="Cobresal",
+                home_goals=1,
+                away_goals=0,
+                home_xg=-0.2,
+            )

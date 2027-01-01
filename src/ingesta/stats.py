@@ -24,7 +24,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+import numpy as np
+from scipy.optimize import nnls
+
 from ingesta.catalogo import buscar_equipo, normalizar_nombre_equipo
+from ingesta.jugadores import ESPNPlayerStatsConnector, EstadisticaJugador
 from modelo.dixon_coles import PartidoHistorico
 
 ESPN_CHI1_SCOREBOARD_URL: str = (
@@ -50,6 +54,10 @@ _CSV_COLUMNS: tuple[str, ...] = (
     "away_goals",
     "home_xg",
     "away_xg",
+    "home_shots",
+    "away_shots",
+    "home_shots_on_target",
+    "away_shots_on_target",
     "odds_h",
     "odds_d",
     "odds_a",
@@ -250,6 +258,10 @@ class RegistroPartido:
     away_goals: int
     home_xg: float | None = None
     away_xg: float | None = None
+    home_shots: int | None = None
+    away_shots: int | None = None
+    home_shots_on_target: int | None = None
+    away_shots_on_target: int | None = None
     cuotas_1x2: tuple[float, float, float] | None = None
     estadio: str | None = None
 
@@ -263,7 +275,12 @@ class RegistroPartido:
         if self.home_team == self.away_team:
             raise ValueError(f"Un equipo no puede jugar contra sí mismo: {self.home_team!r}.")
 
-    def a_partido_historico(self) -> PartidoHistorico:
+    def a_partido_historico(
+        self,
+        *,
+        home_xg_override: float | None = None,
+        away_xg_override: float | None = None,
+    ) -> PartidoHistorico:
         """Convierte el registro al contrato ligero esperado por `DixonColesModel`."""
         return PartidoHistorico(
             fecha=self.fecha_utc,
@@ -271,8 +288,8 @@ class RegistroPartido:
             away_team=self.away_team,
             home_goals=self.home_goals,
             away_goals=self.away_goals,
-            home_xg=self.home_xg,
-            away_xg=self.away_xg,
+            home_xg=self.home_xg if home_xg_override is None else home_xg_override,
+            away_xg=self.away_xg if away_xg_override is None else away_xg_override,
             estadio=self.estadio,
         )
 
@@ -289,11 +306,78 @@ class RegistroPartido:
             "away_goals": self.away_goals,
             "home_xg": self.home_xg,
             "away_xg": self.away_xg,
+            "home_shots": self.home_shots,
+            "away_shots": self.away_shots,
+            "home_shots_on_target": self.home_shots_on_target,
+            "away_shots_on_target": self.away_shots_on_target,
             "odds_h": o_h,
             "odds_d": o_d,
             "odds_a": o_a,
             "estadio": self.estadio,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class EstimadorXGPorTiros:
+    """Proxy no negativo de xG calibrado estrictamente en muestra desde tiros ESPN.
+
+    Estima `xG_shots = w_sot * shots_on_target + w_off * max(total_shots - shots_on_target, 0)`
+    mediante mínimos cuadrados no negativos (`nnls`) y recalibra la escala para preservar
+    exactamente la media de goles del conjunto de entrenamiento (cero deriva de escala).
+    """
+
+    peso_al_arco: float = 0.28
+    peso_fuera_arco: float = 0.03
+    n_observaciones: int = 0
+
+    @classmethod
+    def fit(cls, partidos: Sequence[RegistroPartido]) -> "EstimadorXGPorTiros":
+        """Ajusta `(peso_al_arco, peso_fuera_arco)` exclusivamente sobre `partidos` pasados."""
+        filas_x: list[tuple[float, float]] = []
+        objetivos: list[float] = []
+        for p in partidos:
+            for shots, sot, goals in (
+                (p.home_shots, p.home_shots_on_target, p.home_goals),
+                (p.away_shots, p.away_shots_on_target, p.away_goals),
+            ):
+                if shots is None or sot is None or shots < 0 or sot < 0:
+                    continue
+                off = max(shots - sot, 0)
+                filas_x.append((float(sot), float(off)))
+                objetivos.append(float(goals))
+
+        if len(filas_x) < 20:
+            return cls(n_observaciones=len(filas_x))
+
+        matriz_x = np.asarray(filas_x, dtype=np.float64)
+        vec_y = np.asarray(objetivos, dtype=np.float64)
+        coef, _ = nnls(matriz_x, vec_y)
+        pred_sum = float(np.sum(matriz_x @ coef))
+        y_sum = float(np.sum(vec_y))
+        if pred_sum > 1e-9 and y_sum > 0.0:
+            coef = coef * (y_sum / pred_sum)
+        return cls(
+            peso_al_arco=float(coef[0]),
+            peso_fuera_arco=float(coef[1]),
+            n_observaciones=len(filas_x),
+        )
+
+    def estimar_equipo(self, shots: int | None, shots_on_target: int | None) -> float | None:
+        """Retorna el proxy de xG para un equipo en un partido o `None` si faltan tiros."""
+        if shots is None or shots_on_target is None or shots < 0 or shots_on_target < 0:
+            return None
+        off = max(shots - shots_on_target, 0)
+        return max(0.0, self.peso_al_arco * shots_on_target + self.peso_fuera_arco * off)
+
+    def a_partido_historico(self, partido: RegistroPartido) -> PartidoHistorico:
+        """Convierte `RegistroPartido` a `PartidoHistorico` preservando xG real si ya existe."""
+        if partido.home_xg is not None and partido.away_xg is not None:
+            return partido.a_partido_historico()
+        h_xg = self.estimar_equipo(partido.home_shots, partido.home_shots_on_target)
+        a_xg = self.estimar_equipo(partido.away_shots, partido.away_shots_on_target)
+        if h_xg is None or a_xg is None:
+            return partido.a_partido_historico()
+        return partido.a_partido_historico(home_xg_override=h_xg, away_xg_override=a_xg)
 
 
 def _parsear_fecha_espn(raw_date: str) -> datetime:
@@ -342,6 +426,33 @@ def _american_a_decimal(moneyline: float) -> float:
     if moneyline > 0.0:
         return 1.0 + moneyline / 100.0
     return 1.0 + 100.0 / abs(moneyline)
+
+
+def _extraer_tiros_espn(competitor: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    """Extrae `(totalShots, shotsOnTarget)` desde el bloque `statistics` de un competidor ESPN."""
+    stats = competitor.get("statistics")
+    if not isinstance(stats, list):
+        return None, None
+    total_shots: int | None = None
+    shots_on_target: int | None = None
+    for item in stats:
+        if not isinstance(item, Mapping):
+            continue
+        nombre = item.get("name")
+        raw_val = item.get("displayValue")
+        if raw_val is None or not str(raw_val).strip():
+            continue
+        if nombre == "totalShots":
+            try:
+                total_shots = max(0, int(round(float(raw_val))))
+            except ValueError:
+                continue
+        elif nombre == "shotsOnTarget":
+            try:
+                shots_on_target = max(0, int(round(float(raw_val))))
+            except ValueError:
+                continue
+    return total_shots, shots_on_target
 
 
 def parsear_eventos_espn(
@@ -409,6 +520,8 @@ def parsear_eventos_espn(
         vistos.add(match_id)
 
         venue_name = comp.get("venue", {}).get("fullName")
+        h_shots, h_sot = _extraer_tiros_espn(home_data)
+        a_shots, a_sot = _extraer_tiros_espn(away_data)
         registros.append(
             RegistroPartido(
                 match_id=match_id,
@@ -418,6 +531,10 @@ def parsear_eventos_espn(
                 away_team=away_team,
                 home_goals=int(raw_hg),
                 away_goals=int(raw_ag),
+                home_shots=h_shots,
+                away_shots=a_shots,
+                home_shots_on_target=h_sot,
+                away_shots_on_target=a_sot,
                 cuotas_1x2=_extraer_cuotas_espn(comp),
                 estadio=str(venue_name).strip() if venue_name else None,
             )
@@ -868,18 +985,52 @@ class ESPNChileConnector:
         """Implementación del contrato `StatsConnector.fetch_matches`."""
         return [r.a_dict() for r in self.fetch_season_records(season)]
 
-    def fetch_player_stats(self, season: int) -> list[dict[str, Any]]:
-        """ESPN scoreboard no expone métricas agregadas por 90 min de jugadores."""
-        raise NotImplementedError(
-            "ESPNChileConnector solo provee resultados de partidos; "
-            "las métricas por 90 min de jugadores corresponden a Vía C (FBref/API-Football)."
+    def fetch_season_player_stats(
+        self,
+        season: int,
+        *,
+        usar_cache: bool = True,
+        enriquecer_core: bool = True,
+    ) -> list[EstadisticaJugador]:
+        """Obtiene estadísticas individuales normalizadas (`EstadisticaJugador`) vía ESPN."""
+        player_connector = ESPNPlayerStatsConnector(
+            cache_dir=self.cache_dir,
+            timeout_seconds=self.timeout_seconds,
+            estricto_catalogo=self.estricto_catalogo,
+            enriquecer_core=enriquecer_core,
         )
+        return player_connector.fetch_season_player_stats(
+            season,
+            usar_cache=usar_cache,
+            enriquecer_core=enriquecer_core,
+        )
+
+    def fetch_player_stats(
+        self,
+        season: int,
+        *,
+        usar_cache: bool = True,
+        enriquecer_core: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Implementación del contrato `StatsConnector.fetch_player_stats(season)`."""
+        registros = self.fetch_season_player_stats(
+            season,
+            usar_cache=usar_cache,
+            enriquecer_core=enriquecer_core,
+        )
+        return [r.a_dict_por_90() for r in registros]
 
 
 def _float_opcional(valor: str | None) -> float | None:
     if valor is None or not valor.strip():
         return None
     return float(valor)
+
+
+def _int_opcional(valor: str | None) -> int | None:
+    if valor is None or not valor.strip():
+        return None
+    return int(round(float(valor)))
 
 
 def guardar_partidos_csv(partidos: Sequence[RegistroPartido], path: Path) -> Path:
@@ -940,6 +1091,10 @@ def cargar_partidos_csv(
                     away_goals=int(fila["away_goals"]),
                     home_xg=_float_opcional(fila.get("home_xg")),
                     away_xg=_float_opcional(fila.get("away_xg")),
+                    home_shots=_int_opcional(fila.get("home_shots")),
+                    away_shots=_int_opcional(fila.get("away_shots")),
+                    home_shots_on_target=_int_opcional(fila.get("home_shots_on_target")),
+                    away_shots_on_target=_int_opcional(fila.get("away_shots_on_target")),
                     cuotas_1x2=cuotas,
                     estadio=estadio_raw or None,
                 )

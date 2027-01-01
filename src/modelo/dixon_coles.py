@@ -57,6 +57,9 @@ class PartidoHistorico:
             raise ValueError(
                 f"Los goles deben ser >= 0; recibido ({self.home_goals}, {self.away_goals})."
             )
+        for nombre, xg in (("home_xg", self.home_xg), ("away_xg", self.away_xg)):
+            if xg is not None and (not math.isfinite(xg) or xg < 0.0):
+                raise ValueError(f"{nombre} debe ser finito y >= 0; recibido {xg}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,18 +124,22 @@ class DixonColesModel:
         xi: float = XI_DEFAULT,
         l2_reg: float = L2_REG_DEFAULT,
         usar_factores_locales: bool = False,
+        peso_xg: float = 0.0,
         rho_bounds: tuple[float, float] = RHO_BOUNDS_DEFAULT,
     ) -> None:
         if not math.isfinite(xi) or xi < 0.0:
             raise ValueError(f"xi debe ser finito y >= 0; recibido {xi}.")
         if not math.isfinite(l2_reg) or l2_reg < 0.0:
             raise ValueError(f"l2_reg debe ser finito y >= 0; recibido {l2_reg}.")
+        if not math.isfinite(peso_xg) or not (0.0 <= peso_xg <= 1.0):
+            raise ValueError(f"peso_xg debe ser finito y estar en [0, 1]; recibido {peso_xg}.")
         if len(rho_bounds) != 2 or rho_bounds[0] >= rho_bounds[1]:
             raise ValueError(f"rho_bounds inválido: {rho_bounds}.")
 
         self.xi = float(xi)
         self.l2_reg = float(l2_reg)
         self.usar_factores_locales = bool(usar_factores_locales)
+        self.peso_xg = float(peso_xg)
         self.rho_bounds = (float(rho_bounds[0]), float(rho_bounds[1]))
 
         self._fitted: bool = False
@@ -146,6 +153,7 @@ class DixonColesModel:
         self.ataque: dict[str, float] = {}
         self.defensa: dict[str, float] = {}
         self.n_partidos_entrenamiento: int = 0
+        self.n_partidos_con_xg: int = 0
         self.log_verosimilitud_: float = float("nan")
         self.converged_: bool = False
 
@@ -199,8 +207,8 @@ class DixonColesModel:
         n_equipos: int,
         h_idx: NDArray[np.int64],
         a_idx: NDArray[np.int64],
-        x_goals: NDArray[np.int64],
-        y_goals: NDArray[np.int64],
+        x_goals: NDArray[np.float64] | NDArray[np.int64],
+        y_goals: NDArray[np.float64] | NDArray[np.int64],
         weights: NDArray[np.float64],
         alt_mask: NDArray[np.float64],
         sint_mask: NDArray[np.float64],
@@ -343,17 +351,36 @@ class DixonColesModel:
 
         h_idx = np.array([idx_equipo[p.home_team] for p in matches], dtype=np.int64)
         a_idx = np.array([idx_equipo[p.away_team] for p in matches], dtype=np.int64)
-        x_goals = np.array([p.home_goals for p in matches], dtype=np.int64)
-        y_goals = np.array([p.away_goals for p in matches], dtype=np.int64)
+        x_int = np.array([p.home_goals for p in matches], dtype=np.int64)
+        y_int = np.array([p.away_goals for p in matches], dtype=np.int64)
+
+        w_xg = self.peso_xg
+        n_con_xg = 0
+        x_eff_list: list[float] = []
+        y_eff_list: list[float] = []
+        for p in matches:
+            tiene_xg = p.home_xg is not None and p.away_xg is not None
+            if tiene_xg:
+                n_con_xg += 1
+            if w_xg > 0.0 and tiene_xg:
+                assert p.home_xg is not None and p.away_xg is not None
+                x_eff_list.append((1.0 - w_xg) * p.home_goals + w_xg * p.home_xg)
+                y_eff_list.append((1.0 - w_xg) * p.away_goals + w_xg * p.away_xg)
+            else:
+                x_eff_list.append(float(p.home_goals))
+                y_eff_list.append(float(p.away_goals))
+        x_goals = np.array(x_eff_list, dtype=np.float64)
+        y_goals = np.array(y_eff_list, dtype=np.float64)
 
         factores = [_resolver_factores_partido(p) for p in matches]
         alt_mask = np.array([1.0 if f[0] else 0.0 for f in factores], dtype=np.float64)
         sint_mask = np.array([1.0 if f[1] else 0.0 for f in factores], dtype=np.float64)
 
-        m_00 = (x_goals == 0) & (y_goals == 0)
-        m_10 = (x_goals == 1) & (y_goals == 0)
-        m_01 = (x_goals == 0) & (y_goals == 1)
-        m_11 = (x_goals == 1) & (y_goals == 1)
+        # La corrección de correlación de empates/marcadores bajos actúa sobre goles reales
+        m_00 = (x_int == 0) & (y_int == 0)
+        m_10 = (x_int == 1) & (y_int == 0)
+        m_01 = (x_int == 0) & (y_int == 1)
+        m_11 = (x_int == 1) & (y_int == 1)
 
         n_libre = n_equipos - 1
         n_extra = 2 if self.usar_factores_locales else 0
@@ -415,12 +442,13 @@ class DixonColesModel:
         self.ataque = {eq: float(alpha[i]) for i, eq in enumerate(equipos_ordenados)}
         self.defensa = {eq: float(beta[i]) for i, eq in enumerate(equipos_ordenados)}
         self.n_partidos_entrenamiento = len(matches)
+        self.n_partidos_con_xg = n_con_xg
         self.converged_ = bool(res.success)
 
         # Log-verosimilitud exacta (incluyendo -lgamma(x+1) - lgamma(y+1)) sin penalización
         const_fact = np.array(
             [
-                math.lgamma(int(x) + 1) + math.lgamma(int(y) + 1)
+                math.lgamma(float(x) + 1.0) + math.lgamma(float(y) + 1.0)
                 for x, y in zip(x_goals, y_goals, strict=True)
             ],
             dtype=np.float64,

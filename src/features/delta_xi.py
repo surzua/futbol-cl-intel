@@ -69,6 +69,10 @@ class PerfilJugadorXI:
     reemplazo_valor_of: float
     reemplazo_valor_def: float
     es_titular_habitual: bool = True
+    athlete_id: str | None = None
+    posicion: str | None = None
+    minutos_efectivos: float = 0.0
+    titularidades: int = 0
 
     def __post_init__(self) -> None:
         if not self.jugador.strip() or not self.equipo.strip():
@@ -78,9 +82,63 @@ class PerfilJugadorXI:
             ("valor_def", self.valor_def),
             ("reemplazo_valor_of", self.reemplazo_valor_of),
             ("reemplazo_valor_def", self.reemplazo_valor_def),
+            ("minutos_efectivos", self.minutos_efectivos),
         ):
             if not math.isfinite(valor):
                 raise ValueError(f"{nombre} debe ser finito; recibido {valor}.")
+        if self.minutos_efectivos < 0.0:
+            raise ValueError(f"minutos_efectivos debe ser >= 0; recibido {self.minutos_efectivos}.")
+        if self.titularidades < 0:
+            raise ValueError(f"titularidades debe ser >= 0; recibido {self.titularidades}.")
+
+    @property
+    def impacto_baja_of(self) -> float:
+        """Pérdida ofensiva `v_titular_of - v_reemplazo_of` ante ausencia completa."""
+        return self.valor_of - self.reemplazo_valor_of
+
+    @property
+    def impacto_baja_def(self) -> float:
+        """Pérdida defensiva `v_titular_def - v_reemplazo_def` ante ausencia completa."""
+        return self.valor_def - self.reemplazo_valor_def
+
+    def a_dict(self) -> dict[str, object]:
+        """Serializa el perfil a un diccionario JSON-friendly auditable."""
+        return {
+            "jugador": self.jugador,
+            "equipo": self.equipo,
+            "athlete_id": self.athlete_id,
+            "posicion": self.posicion,
+            "es_titular_habitual": self.es_titular_habitual,
+            "minutos_efectivos": round(self.minutos_efectivos, 1),
+            "titularidades": self.titularidades,
+            "valor_of": round(self.valor_of, 5),
+            "valor_def": round(self.valor_def, 5),
+            "reemplazo_valor_of": round(self.reemplazo_valor_of, 5),
+            "reemplazo_valor_def": round(self.reemplazo_valor_def, 5),
+        }
+
+    @classmethod
+    def desde_dict(cls, data: dict[str, object]) -> "PerfilJugadorXI":
+        """Reconstruye `PerfilJugadorXI` desde un diccionario serializado en JSON."""
+        raw_aid = data.get("athlete_id")
+        raw_pos = data.get("posicion")
+        return cls(
+            jugador=str(data["jugador"]),
+            equipo=str(data["equipo"]),
+            valor_of=float(data["valor_of"]),  # type: ignore[arg-type]
+            valor_def=float(data["valor_def"]),  # type: ignore[arg-type]
+            reemplazo_valor_of=float(data["reemplazo_valor_of"]),  # type: ignore[arg-type]
+            reemplazo_valor_def=float(data["reemplazo_valor_def"]),  # type: ignore[arg-type]
+            es_titular_habitual=bool(data.get("es_titular_habitual", True)),
+            athlete_id=(
+                str(raw_aid).strip() if raw_aid is not None and str(raw_aid).strip() else None
+            ),
+            posicion=(
+                str(raw_pos).strip() if raw_pos is not None and str(raw_pos).strip() else None
+            ),
+            minutos_efectivos=float(data.get("minutos_efectivos", 0.0)),  # type: ignore[arg-type]
+            titularidades=int(data.get("titularidades", 0)),  # type: ignore[arg-type]
+        )
 
 
 def _canonicalizar_equipo(nombre: str) -> str:
@@ -116,6 +174,7 @@ def construir_ausencias_desde_eventos(
     eventos: Sequence[NewsEvent] = (),
     cutoff_ts: datetime | None = None,
     planilla_confirmada: Sequence[str] | None = None,
+    planilla_confirmada_ids: Sequence[str] | None = None,
     solo_confirmados: bool = True,
     strict_cutoff: bool = True,
 ) -> tuple[list[AusenciaXI], list[NewsEvent]]:
@@ -127,7 +186,9 @@ def construir_ausencias_desde_eventos(
     Reglas:
         - Si `planilla_confirmada` es provista (horizonte `T-45m`), colapsa la
           incertidumbre a `p_ausencia ∈ {0.0, 1.0}`: todo titular habitual ausente de
-          la planilla confirmada entra con `p_ausencia = 1.0`.
+          la planilla confirmada entra con `p_ausencia = 1.0`. Si además se entregan
+          `planilla_confirmada_ids` y el `PerfilJugadorXI` posee `athlete_id`, cruza
+          primero por ID exacto antes de recurrir al matching por nombre.
         - Si `planilla_confirmada` es `None` (horizonte `T-24h`), toma el evento más
           reciente por titular habitual (en categorías `baja_fisica`, `duda_fisica` o
           `suspension`), respetando `cutoff_ts` y el filtro anti-humo `solo_confirmados`.
@@ -170,9 +231,17 @@ def construir_ausencias_desde_eventos(
 
     # Modo T-45m: planilla oficial colapsa incertidumbre a {0.0, 1.0}
     if planilla_confirmada is not None:
+        ids_planilla = {
+            str(aid).strip() for aid in (planilla_confirmada_ids or ()) if str(aid).strip()
+        }
         ausencias: list[AusenciaXI] = []
         for titular in titulares:
-            en_planilla = any(
+            en_planilla_id = (
+                titular.athlete_id is not None
+                and bool(ids_planilla)
+                and titular.athlete_id in ids_planilla
+            )
+            en_planilla = en_planilla_id or any(
                 jugadores_coinciden(titular.jugador, nombre_xi) for nombre_xi in planilla_confirmada
             )
             if not en_planilla:
