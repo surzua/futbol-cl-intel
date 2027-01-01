@@ -142,6 +142,27 @@ class PartidoProgramado:
 
 
 @dataclass(frozen=True, slots=True)
+class JugadorAlineacion:
+    """Jugador estructurado extraído desde ESPN `summary` (listo para cruce en Fase 5)."""
+
+    nombre: str
+    athlete_id: str | None = None
+    posicion: str | None = None
+    dorsal: str | None = None
+    titular: bool = True
+
+    def a_dict(self) -> dict[str, Any]:
+        """Serializa el jugador a un diccionario compatible con JSON."""
+        return {
+            "athlete_id": self.athlete_id,
+            "nombre": self.nombre,
+            "posicion": self.posicion,
+            "dorsal": self.dorsal,
+            "titular": self.titular,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class AlineacionPartido:
     """Planilla titular y banca extraída desde ESPN `summary` para un partido."""
 
@@ -154,6 +175,8 @@ class AlineacionPartido:
     suplentes_away: tuple[str, ...] = ()
     formacion_home: str | None = None
     formacion_away: str | None = None
+    jugadores_home: tuple[JugadorAlineacion, ...] = ()
+    jugadores_away: tuple[JugadorAlineacion, ...] = ()
 
     @property
     def home_confirmada(self) -> bool:
@@ -180,6 +203,20 @@ class AlineacionPartido:
         """Retorna el XI visitante si está confirmado; `None` en caso contrario."""
         return self.titulares_away if self.away_confirmada else None
 
+    @property
+    def ids_titulares_home(self) -> tuple[str, ...]:
+        """IDs de ESPN de los titulares locales (vacío si la fuente no los incluyó)."""
+        return tuple(
+            j.athlete_id for j in self.jugadores_home if j.titular and j.athlete_id is not None
+        )
+
+    @property
+    def ids_titulares_away(self) -> tuple[str, ...]:
+        """IDs de ESPN de los titulares visitantes (vacío si la fuente no los incluyó)."""
+        return tuple(
+            j.athlete_id for j in self.jugadores_away if j.titular and j.athlete_id is not None
+        )
+
     def a_dict(self) -> dict[str, Any]:
         """Serializa la alineación a un diccionario plano compatible con JSON."""
         return {
@@ -195,6 +232,8 @@ class AlineacionPartido:
             "titulares_away": list(self.titulares_away),
             "suplentes_home": list(self.suplentes_home),
             "suplentes_away": list(self.suplentes_away),
+            "jugadores_home": [j.a_dict() for j in self.jugadores_home],
+            "jugadores_away": [j.a_dict() for j in self.jugadores_away],
         }
 
 
@@ -481,15 +520,45 @@ def parsear_fixtures_espn(
     return fixtures
 
 
-def _extraer_nombre_jugador_espn(entry: Mapping[str, Any]) -> str | None:
+def _extraer_jugador_espn(entry: Mapping[str, Any]) -> JugadorAlineacion | None:
     athlete = entry.get("athlete")
     if not isinstance(athlete, Mapping):
         return None
+    nombre: str | None = None
     for campo in ("displayName", "fullName", "shortName"):
         valor = athlete.get(campo)
         if isinstance(valor, str) and valor.strip():
-            return valor.strip()
-    return None
+            nombre = valor.strip()
+            break
+    if not nombre:
+        return None
+
+    raw_id = athlete.get("id")
+    athlete_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else None
+
+    posicion: str | None = None
+    for pos_obj in (entry.get("position"), athlete.get("position")):
+        if isinstance(pos_obj, Mapping):
+            for campo_pos in ("abbreviation", "displayName", "name"):
+                val_pos = pos_obj.get(campo_pos)
+                if isinstance(val_pos, str) and val_pos.strip():
+                    posicion = val_pos.strip()
+                    break
+        elif isinstance(pos_obj, str) and pos_obj.strip():
+            posicion = pos_obj.strip()
+        if posicion:
+            break
+
+    raw_dorsal = entry.get("jersey") if entry.get("jersey") is not None else athlete.get("jersey")
+    dorsal = str(raw_dorsal).strip() if raw_dorsal is not None and str(raw_dorsal).strip() else None
+
+    return JugadorAlineacion(
+        nombre=nombre,
+        athlete_id=athlete_id,
+        posicion=posicion,
+        dorsal=dorsal,
+        titular=bool(entry.get("starter")),
+    )
 
 
 def parsear_alineacion_espn(
@@ -510,6 +579,8 @@ def parsear_alineacion_espn(
     titulares_away: list[str] = []
     suplentes_home: list[str] = []
     suplentes_away: list[str] = []
+    jugadores_home: list[JugadorAlineacion] = []
+    jugadores_away: list[JugadorAlineacion] = []
     formacion_home: str | None = None
     formacion_away: str | None = None
 
@@ -536,29 +607,38 @@ def parsear_alineacion_espn(
 
         titulares: list[str] = []
         suplentes: list[str] = []
+        jugadores: list[JugadorAlineacion] = []
         vistos: set[str] = set()
         for entry in bloque.get("roster") or []:
             if not isinstance(entry, Mapping):
                 continue
-            nombre = _extraer_nombre_jugador_espn(entry)
-            if not nombre or nombre in vistos:
+            jugador = _extraer_jugador_espn(entry)
+            if jugador is None:
                 continue
-            vistos.add(nombre)
-            if bool(entry.get("starter")):
-                titulares.append(nombre)
+            clave_dedup = (
+                f"id:{jugador.athlete_id}" if jugador.athlete_id else f"n:{jugador.nombre}"
+            )
+            if clave_dedup in vistos:
+                continue
+            vistos.add(clave_dedup)
+            jugadores.append(jugador)
+            if jugador.titular:
+                titulares.append(jugador.nombre)
             else:
-                suplentes.append(nombre)
+                suplentes.append(jugador.nombre)
 
         if lado == "home":
             home_team = nombre_team
             formacion_home = formacion
             titulares_home = titulares
             suplentes_home = suplentes
+            jugadores_home = jugadores
         else:
             away_team = nombre_team
             formacion_away = formacion
             titulares_away = titulares
             suplentes_away = suplentes
+            jugadores_away = jugadores
 
     return AlineacionPartido(
         event_id=str(event_id).strip(),
@@ -570,6 +650,8 @@ def parsear_alineacion_espn(
         suplentes_away=tuple(suplentes_away),
         formacion_home=formacion_home,
         formacion_away=formacion_away,
+        jugadores_home=tuple(jugadores_home),
+        jugadores_away=tuple(jugadores_away),
     )
 
 

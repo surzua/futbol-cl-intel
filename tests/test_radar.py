@@ -215,6 +215,9 @@ class TestConstruccionYRenderRadar:
         assert "Base Dixon-Coles" in md
         assert "Ajustado `T-24h`" in md
         assert "Ajustado `T-45m`" in md
+        assert "Mercado (devig potencia)" in md
+        assert "Δ Modelo vs Mercado" in md
+        assert "1.85/3.50/4.20" in md
         assert "Confirmados (`c_e = 1`" in md
         assert "Rumores / 1 fuente (`c_e = 0`" in md
         assert "Ñublense" in md
@@ -226,6 +229,9 @@ class TestConstruccionYRenderRadar:
         assert "<script>alert(1)</script>" not in html_doc
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_doc
         assert "Colo-Colo vs. Cobresal" in html_doc
+        assert "Mercado (devig potencia)" in html_doc
+        assert "Δ Modelo vs Mercado" in html_doc
+        assert "1.85/3.50/4.20" in html_doc
 
     def test_cli_genera_md_html_y_archivo_fechado_sin_predicciones(self, tmp_path: Path) -> None:
         ahora = datetime(2027, 1, 5, 14, 0, tzinfo=UTC)

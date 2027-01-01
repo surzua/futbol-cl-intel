@@ -188,6 +188,8 @@ class RegistroPrediccionShadow(BaseModel):
     planilla_away_confirmada: bool = False
     planilla_home: list[str] | None = None
     planilla_away: list[str] | None = None
+    planilla_home_ids: list[str] | None = None
+    planilla_away_ids: list[str] | None = None
     cuotas_1x2: tuple[float, float, float] | None = None
     fuente_cuotas: str | None = None
     n_bookmakers_cuotas: int = 0
@@ -381,6 +383,16 @@ def _construir_registro_prediccion(
     ev_a = resultado.eventos_blandos_a
     plan_h = list(alineacion.titulares_home) if alineacion and alineacion.home_confirmada else None
     plan_a = list(alineacion.titulares_away) if alineacion and alineacion.away_confirmada else None
+    plan_h_ids = (
+        list(alineacion.ids_titulares_home)
+        if alineacion and alineacion.home_confirmada and alineacion.ids_titulares_home
+        else None
+    )
+    plan_a_ids = (
+        list(alineacion.ids_titulares_away)
+        if alineacion and alineacion.away_confirmada and alineacion.ids_titulares_away
+        else None
+    )
     cuotas_1x2 = cuota.cuotas_consenso_1x2 if cuota is not None else fixture.cuotas_1x2
 
     return RegistroPrediccionShadow(
@@ -416,6 +428,8 @@ def _construir_registro_prediccion(
         planilla_away_confirmada=bool(alineacion and alineacion.away_confirmada),
         planilla_home=plan_h,
         planilla_away=plan_a,
+        planilla_home_ids=plan_h_ids,
+        planilla_away_ids=plan_a_ids,
         cuotas_1x2=cuotas_1x2,
         fuente_cuotas=cuota.fuente if cuota is not None else None,
         n_bookmakers_cuotas=cuota.n_bookmakers if cuota is not None else 0,

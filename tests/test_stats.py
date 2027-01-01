@@ -183,11 +183,21 @@ def _payload_summary_espn(*, incluir_titulares: bool = True) -> dict[str, Any]:
         if not incluir_titulares:
             return []
         titulares = [
-            {"starter": True, "athlete": {"displayName": f"{prefijo} Titular {i}"}}
+            {
+                "starter": True,
+                "jersey": str(i),
+                "position": {"abbreviation": "GK" if i == 1 else "MF"},
+                "athlete": {"id": f"{prefijo}-{i}", "displayName": f"{prefijo} Titular {i}"},
+            }
             for i in range(1, 12)
         ]
         suplentes = [
-            {"starter": False, "athlete": {"displayName": f"{prefijo} Suplente {i}"}}
+            {
+                "starter": False,
+                "jersey": str(11 + i),
+                "position": {"abbreviation": "FW"},
+                "athlete": {"id": f"{prefijo}-S{i}", "displayName": f"{prefijo} Suplente {i}"},
+            }
             for i in range(1, 8)
         ]
         return titulares + suplentes
@@ -262,6 +272,12 @@ class TestParserFixturesYLineupsESPN:
         assert confirmada.confirmada is True
         assert len(confirmada.titulares_home) == 11
         assert len(confirmada.suplentes_home) == 7
+        assert len(confirmada.jugadores_home) == 18
+        assert len(confirmada.ids_titulares_home) == 11
+        assert confirmada.jugadores_home[0].athlete_id == "CC-1"
+        assert confirmada.jugadores_home[0].posicion == "GK"
+        assert confirmada.jugadores_home[0].dorsal == "1"
+        assert confirmada.jugadores_home[0].titular is True
         assert confirmada.planilla_home_o_none == confirmada.titulares_home
         assert confirmada.planilla_away_o_none == confirmada.titulares_away
 

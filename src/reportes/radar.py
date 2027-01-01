@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from evaluacion.metricas import MetodoDevig, calcular_margen_cuotas, remover_vig_1x2
 from features.runner import (
     DEFAULT_EVENTS_PATH,
     DEFAULT_PREDICTIONS_PATH,
@@ -446,6 +447,20 @@ def _fmt_marcador(marcador: tuple[int, int]) -> str:
     return f"{marcador[0]}-{marcador[1]}"
 
 
+def _calcular_mercado_devig(
+    cuotas_1x2: tuple[float, float, float] | None,
+) -> tuple[tuple[float, float, float], float] | None:
+    """Retorna `(probs_devig_potencia, margen_vig)` o `None` si no hay cuotas válidas."""
+    if cuotas_1x2 is None:
+        return None
+    try:
+        probs = remover_vig_1x2(cuotas_1x2, metodo=MetodoDevig.POTENCIA)
+        vig = calcular_margen_cuotas(cuotas_1x2)
+    except ValueError:
+        return None
+    return probs, vig
+
+
 def _fmt_evento_md(ev: NewsEvent) -> str:
     etiqueta_cat = ETIQUETAS_CATEGORIA.get(ev.categoria, ev.categoria.value)
     prefijo_jug = f"**{ev.jugador}** — " if ev.jugador else ""
@@ -562,15 +577,30 @@ def renderizar_radar_markdown(boletin: BoletinRadar) -> str:
                 f"{_fmt_delta_pp(pa[0], pb[0])} | {_fmt_delta_pp(pa[1], pb[1])} | "
                 f"{_fmt_delta_pp(pa[2], pb[2])} | — | — |"
             )
+            mercado = _calcular_mercado_devig(pred.cuotas_1x2)
+            if mercado is not None and pred.cuotas_1x2 is not None:
+                pm, vig = mercado
+                o_h, o_d, o_a = pred.cuotas_1x2
+                lineas.append(
+                    f"| **Mercado (devig potencia)** | {_fmt_pct(pm[0])} | {_fmt_pct(pm[1])} | "
+                    f"{_fmt_pct(pm[2])} | — | `{o_h:.2f}/{o_d:.2f}/{o_a:.2f}` "
+                    f"(vig {vig * 100.0:.1f}%) |"
+                )
+                lineas.append(
+                    f"| **Δ Modelo vs Mercado** | "
+                    f"{_fmt_delta_pp(pa[0], pm[0])} | {_fmt_delta_pp(pa[1], pm[1])} | "
+                    f"{_fmt_delta_pp(pa[2], pm[2])} | — | — |"
+                )
             lineas.append("")
 
             planilla_txt = (
                 f"Local={'sí' if pred.planilla_home_confirmada else 'no'}, "
                 f"Visita={'sí' if pred.planilla_away_confirmada else 'no'}"
             )
+            fuente_cuotas_txt = f" ({pred.fuente_cuotas})" if pred.fuente_cuotas else ""
             cuotas_txt = (
                 f" · **Cuotas 1X2:** `{pred.cuotas_1x2[0]:.2f} / {pred.cuotas_1x2[1]:.2f} / "
-                f"{pred.cuotas_1x2[2]:.2f}`"
+                f"{pred.cuotas_1x2[2]:.2f}`{fuente_cuotas_txt}"
                 if pred.cuotas_1x2 is not None
                 else ""
             )
@@ -743,7 +773,35 @@ def renderizar_radar_html(boletin: BoletinRadar) -> str:
                 f"<td>{_fmt_delta_pp(pa[0], pb[0])}</td><td>{_fmt_delta_pp(pa[1], pb[1])}</td>"
                 f"<td>{_fmt_delta_pp(pa[2], pb[2])}</td><td>—</td><td>—</td></tr>"
             )
+            mercado = _calcular_mercado_devig(pred.cuotas_1x2)
+            if mercado is not None and pred.cuotas_1x2 is not None:
+                pm, vig = mercado
+                o_h, o_d, o_a = pred.cuotas_1x2
+                filas.append(
+                    f"<tr><td><strong>Mercado (devig potencia)</strong></td>"
+                    f"<td>{_fmt_pct(pm[0])}</td><td>{_fmt_pct(pm[1])}</td>"
+                    f"<td>{_fmt_pct(pm[2])}</td><td>—</td>"
+                    f"<td><code>{o_h:.2f}/{o_d:.2f}/{o_a:.2f}</code> "
+                    f"(vig {vig * 100.0:.1f}%)</td></tr>"
+                )
+                filas.append(
+                    f"<tr><td><strong>Δ Modelo vs Mercado</strong></td>"
+                    f"<td>{_fmt_delta_pp(pa[0], pm[0])}</td>"
+                    f"<td>{_fmt_delta_pp(pa[1], pm[1])}</td>"
+                    f"<td>{_fmt_delta_pp(pa[2], pm[2])}</td><td>—</td><td>—</td></tr>"
+                )
             kickoff_html = html.escape(tarjeta.kickoff_ts.strftime("%Y-%m-%d %H:%M UTC"))
+            planilla_html = (
+                f"Local={'sí' if pred.planilla_home_confirmada else 'no'}, "
+                f"Visita={'sí' if pred.planilla_away_confirmada else 'no'}"
+            )
+            cuotas_html = ""
+            if pred.cuotas_1x2 is not None:
+                fuente_html = f" ({html.escape(pred.fuente_cuotas)})" if pred.fuente_cuotas else ""
+                cuotas_html = (
+                    f" · Cuotas 1X2: <code>{pred.cuotas_1x2[0]:.2f} / "
+                    f"{pred.cuotas_1x2[1]:.2f} / {pred.cuotas_1x2[2]:.2f}</code>{fuente_html}"
+                )
             secciones_partidos.append(
                 f'<section class="card">'
                 f"<h3>{html.escape(tarjeta.home_team)} vs. {html.escape(tarjeta.away_team)} "
@@ -752,6 +810,10 @@ def renderizar_radar_html(boletin: BoletinRadar) -> str:
                 f"<table><thead><tr><th>Corte</th><th>Local</th><th>Empate</th><th>Visita</th>"
                 f"<th>Marcador</th><th>λ_H / λ_A</th></tr></thead>"
                 f"<tbody>{''.join(filas)}</tbody></table>"
+                f'<p class="meta">Señales: <code>S_news=({pred.s_news_h:+.3f}, '
+                f"{pred.s_news_a:+.3f})</code> · <code>δ_XI^of=({pred.delta_xi_h_of:+.3f}, "
+                f"{pred.delta_xi_a_of:+.3f})</code> · Planillas: {planilla_html}"
+                f"{cuotas_html}</p>"
                 f'<div class="grid-2">'
                 f"{_render_bloque_equipo_html(tarjeta.resumen_home)}"
                 f"{_render_bloque_equipo_html(tarjeta.resumen_away)}"
