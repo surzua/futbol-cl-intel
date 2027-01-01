@@ -1,4 +1,4 @@
-# 📡 Radar de Inteligencia Deportiva — Primera División Chile (2027-01-01 16:01 UTC)
+# 📡 Radar de Inteligencia Deportiva — Primera División Chile (2027-01-01 17:01 UTC)
 
 > **Ventana de noticias:** últimas 168h · **Partidos con snapshot:** 0 · **Confirmados (`c_e = 1`):** 1 · **Rumores (`c_e = 0`):** 5
 
@@ -15,7 +15,7 @@ _No hay partidos con snapshots congelados (`T-24h` / `T-45m`) en la ventana actu
 ### Audax Italiano
 - **Confirmados (`c_e = 1`):** ninguno.
 - **Rumores / 1 fuente (`c_e = 0`, excluidos del modelo · 2):**
-  - **[Duda física]** **Damián Pizarro** — Damián Pizarro, jugador de Audax Italiano, estuvo involucrado en un choque vehicular con tres vehículos y tres personas lesionadas; su estado físico no ha sido confirmado, generando duda sobre su disponibilidad para el próximo partido. (`p_aus=0.50`) — *Fuentes: RedGol* (`2027-01-01 15:48 UTC`)
+  - **[Duda física]** **Damián Pizarro** — Damián Pizarro, delantero de Audax Italiano, estuvo involucrado en un accidente vehicular que dejó tres lesionados; su estado físico para el próximo partido es incierto. (`p_aus=0.50`) — *Fuentes: RedGol* (`2027-01-01 17:00 UTC`)
   - **[Cambio de DT]** Audax Italiano oficializó a Ezequiel Medrán como su nuevo entrenador para 2027. — *Fuentes: RedGol* (`2026-12-30 14:05 UTC`)
 
 ### Cobresal
