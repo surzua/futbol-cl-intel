@@ -48,6 +48,7 @@ from ingesta.stats import ESPNChileConnector, RegistroPartido
 from modelo.ajuste import (
     KAPPA_DEFAULT,
     TAU_DEFAULT,
+    acotar_rho_factible,
     ajustar_snapshot,
     calcular_matriz_poisson,
 )
@@ -226,6 +227,8 @@ class ResultadoAblacionMultimodal:
     delta_ll_t45m_vs_base: float | None
     delta_ll_t45m_vs_t24h: float | None
     delta_ll_t45m_vs_mercado: float | None
+    delta_ll_mercado_potencia_vs_base: float | None = None
+    delta_ll_mercado_proporcional_vs_base: float | None = None
 
 
 def _probs_desde_snapshot(
@@ -238,11 +241,12 @@ def _probs_desde_snapshot(
     max_goals: int,
 ) -> tuple[float, float, float]:
     tasas = ajustar_snapshot(snap, tau=tau, kappa=kappa, alpha_xi=alpha_xi)
+    rho_factible = acotar_rho_factible(tasas.lambda_h_adj, tasas.lambda_a_adj, rho)
     return calcular_matriz_poisson(
         tasas.lambda_h_adj,
         tasas.lambda_a_adj,
         max_goals=max_goals,
-        rho=rho,
+        rho=rho_factible,
     ).probs_1x2
 
 
@@ -580,6 +584,8 @@ def ejecutar_ablacion_multimodal(
     met_mkt_pow: ResumenMetricas1X2 | None = None
     met_mkt_prop: ResumenMetricas1X2 | None = None
     delta_45_vs_mkt: float | None = None
+    delta_mkt_pow_vs_base: float | None = None
+    delta_mkt_prop_vs_base: float | None = None
     if regs_mkt:
         out_mkt = [int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in regs_mkt]
         met_mkt_pow = resumen_evaluacion_1x2(
@@ -598,6 +604,23 @@ def ejecutar_ablacion_multimodal(
             ],
             out_mkt,
         )
+        # Comparación justa contra baseline exactamente sobre el mismo subconjunto con cuotas
+        ll_base_en_mkt = log_loss_1x2(
+            [
+                _probs_desde_snapshot(
+                    r.snapshot_referencia_base(),
+                    alpha_xi=0.0,
+                    tau=0.0,
+                    kappa=kappa,
+                    rho=r.rho,
+                    max_goals=max_goals,
+                )
+                for r in regs_mkt
+            ],
+            out_mkt,
+        )
+        delta_mkt_pow_vs_base = met_mkt_pow.log_loss - ll_base_en_mkt
+        delta_mkt_prop_vs_base = met_mkt_prop.log_loss - ll_base_en_mkt
         regs_45_mkt = [r for r in regs_mkt if r.snapshot_t45m is not None]
         if regs_45_mkt:
             out_45_mkt = [
@@ -642,6 +665,8 @@ def ejecutar_ablacion_multimodal(
         delta_ll_t45m_vs_base=delta_45_vs_base,
         delta_ll_t45m_vs_t24h=delta_45_vs_24,
         delta_ll_t45m_vs_mercado=delta_45_vs_mkt,
+        delta_ll_mercado_potencia_vs_base=delta_mkt_pow_vs_base,
+        delta_ll_mercado_proporcional_vs_base=delta_mkt_prop_vs_base,
     )
 
 
@@ -658,31 +683,41 @@ def formatear_reporte_ablacion_multimodal(ablacion: ResultadoAblacionMultimodal)
     )
     if ablacion.metricas_t24h is not None:
         m = ablacion.metricas_t24h
-        d = ablacion.delta_ll_t24h_vs_base or 0.0
+        d = ablacion.delta_ll_t24h_vs_base if ablacion.delta_ll_t24h_vs_base is not None else 0.0
         lineas.append(
             f"| T-24h | {m.n_partidos} | {m.log_loss:.4f} | {m.brier_score:.4f} | "
             f"{m.rps:.4f} | {m.accuracy:.3f} | {d:+.4f} |"
         )
     if ablacion.metricas_t45m is not None:
         m = ablacion.metricas_t45m
-        d = ablacion.delta_ll_t45m_vs_base or 0.0
+        d = ablacion.delta_ll_t45m_vs_base if ablacion.delta_ll_t45m_vs_base is not None else 0.0
         lineas.append(
             f"| T-45m | {m.n_partidos} | {m.log_loss:.4f} | {m.brier_score:.4f} | "
             f"{m.rps:.4f} | {m.accuracy:.3f} | {d:+.4f} |"
         )
     if ablacion.metricas_mercado_potencia is not None:
         mk = ablacion.metricas_mercado_potencia
+        d_mk = (
+            ablacion.delta_ll_mercado_potencia_vs_base
+            if ablacion.delta_ll_mercado_potencia_vs_base is not None
+            else mk.log_loss - b.log_loss
+        )
         lineas.append(
             f"| mercado_devig_potencia | {mk.n_partidos} | {mk.log_loss:.4f} | "
             f"{mk.brier_score:.4f} | {mk.rps:.4f} | {mk.accuracy:.3f} | "
-            f"{mk.log_loss - b.log_loss:+.4f} |"
+            f"{d_mk:+.4f} |"
         )
     if ablacion.metricas_mercado_proporcional is not None:
         mkp = ablacion.metricas_mercado_proporcional
+        d_mkp = (
+            ablacion.delta_ll_mercado_proporcional_vs_base
+            if ablacion.delta_ll_mercado_proporcional_vs_base is not None
+            else mkp.log_loss - b.log_loss
+        )
         lineas.append(
             f"| mercado_devig_proporcional | {mkp.n_partidos} | {mkp.log_loss:.4f} | "
             f"{mkp.brier_score:.4f} | {mkp.rps:.4f} | {mkp.accuracy:.3f} | "
-            f"{mkp.log_loss - b.log_loss:+.4f} |"
+            f"{d_mkp:+.4f} |"
         )
     u = ablacion.metricas_uniforme
     lineas.append(

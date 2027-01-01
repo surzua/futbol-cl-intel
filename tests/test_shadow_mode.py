@@ -165,3 +165,39 @@ class TestOrquestadorShadowModeEndToEnd:
         assert abl.metricas_t24h is not None
         assert abl.metricas_t45m is not None
         assert abl.metricas_mercado_potencia is not None
+
+    def test_reacota_rho_si_ajuste_multimodal_incrementa_lambdas(self) -> None:
+        modelo = _modelo_dixon_coles_entrenado()
+        # Forzar tasas base altas + rho positivo al borde de factibilidad
+        modelo.mu_0 = 0.6
+        modelo.home_adv = 0.25
+        modelo.rho = 0.30
+
+        kickoff = datetime(2026, 6, 1, 20, 0, tzinfo=UTC)
+        cutoff = kickoff - timedelta(minutes=45)
+        # Baja defensiva fuerte del visitante eleva lambda_h_adj por encima del límite original
+        plantel_visita = [
+            PerfilJugadorXI(
+                jugador="Defensa Estrella",
+                equipo="Audax Italiano",
+                valor_of=0.05,
+                valor_def=0.90,
+                reemplazo_valor_of=0.05,
+                reemplazo_valor_def=0.10,
+            )
+        ]
+
+        res = generar_y_congelar_snapshot(
+            match_id="CL-2026-RHO-EXTREMO",
+            home_team="Colo-Colo",
+            away_team="Audax Italiano",
+            horizonte=HorizonteSnapshot.T_45M,
+            cutoff_ts=cutoff,
+            kickoff_ts=kickoff,
+            modelo_base=modelo,
+            plantel_a=plantel_visita,
+            planilla_confirmada_a=["Otro Jugador"],
+            alpha_xi=1.5,
+        )
+        assert res.tasas_ajustadas.lambda_h_adj > res.snapshot.lambda_h_base
+        assert math.isclose(sum(res.prediccion_ajustada.probs_1x2), 1.0, abs_tol=1e-12)

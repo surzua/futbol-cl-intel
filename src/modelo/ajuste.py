@@ -201,6 +201,26 @@ def ajustar_snapshot(
     )
 
 
+def acotar_rho_factible(lambda_h: float, lambda_a: float, rho: float) -> float:
+    """Acota `rho` al intervalo factible de Dixon-Coles para `(lambda_h, lambda_a)`.
+
+    Garantiza que los 4 factores de corrección (0-0, 1-0, 0-1, 1-1) sean
+    estrictamente positivos incluso tras ajustes multimodales extremos.
+    """
+    _validar_finito_positivo(lambda_h, "lambda_h")
+    _validar_finito_positivo(lambda_a, "lambda_a")
+    _validar_finito(rho, "rho")
+    if rho == 0.0:
+        return 0.0
+
+    margen = 1e-6
+    rho_min = max(-1.0 / lambda_h, -1.0 / lambda_a) + margen
+    rho_max = min(1.0 / (lambda_h * lambda_a), 1.0) - margen
+    if rho_min >= rho_max:
+        return 0.0
+    return min(max(rho, rho_min), rho_max)
+
+
 def _poisson_pmf_vector(lam: float, max_goals: int) -> NDArray[np.float64]:
     """Calcula P(X = k) para k = 0..max_goals en escala logarítmica para estabilidad numérica."""
     ks = np.arange(max_goals + 1, dtype=np.float64)

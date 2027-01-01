@@ -27,6 +27,7 @@ packages = [
     "src/features",
     "src/modelo",
     "src/evaluacion",
+    "src/reportes",
 ]
 
 [tool.pytest.ini_options]

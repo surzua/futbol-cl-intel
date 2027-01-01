@@ -25,7 +25,7 @@ from numpy.typing import NDArray
 from scipy.optimize import minimize
 
 from ingesta.catalogo import buscar_equipo
-from modelo.ajuste import ResultadoPoisson, calcular_matriz_poisson
+from modelo.ajuste import ResultadoPoisson, acotar_rho_factible, calcular_matriz_poisson
 
 XI_DEFAULT: float = 0.0018  # Vida media aproximada de ~385 días (1 temporada)
 L2_REG_DEFAULT: float = 1e-3
@@ -90,18 +90,7 @@ def _a_timestamp_dias(valor: date | datetime) -> float:
     return dt.timestamp() / 86400.0
 
 
-def _acotar_rho_factible(lambda_h: float, lambda_a: float, rho: float) -> float:
-    """Acota `rho` al intervalo factible de Dixon-Coles para `(lambda_h, lambda_a)`.
-
-    Garantiza que los 4 factores de corrección (0-0, 1-0, 0-1, 1-1) sean
-    estrictamente positivos incluso en cruces muy desbalanceados.
-    """
-    margen = 1e-6
-    rho_min = max(-1.0 / lambda_h, -1.0 / lambda_a) + margen
-    rho_max = min(1.0 / (lambda_h * lambda_a), 1.0) - margen
-    if rho_min >= rho_max:
-        return 0.0
-    return min(max(rho, rho_min), rho_max)
+_acotar_rho_factible = acotar_rho_factible
 
 
 def _resolver_factores_partido(partido: PartidoHistorico) -> tuple[bool, bool]:

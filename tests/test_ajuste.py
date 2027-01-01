@@ -8,6 +8,7 @@ from pydantic import ValidationError
 
 from features.schemas import HorizonteSnapshot, MatchSnapshot
 from modelo.ajuste import (
+    acotar_rho_factible,
     ajustar_snapshot,
     ajustar_tasas,
     calcular_matriz_poisson,
@@ -176,6 +177,22 @@ class TestMatrizPoisson:
         favorito_local = calcular_matriz_poisson(1.8, 0.7)
         assert favorito_local.prob_local > favorito_local.prob_visita
         assert favorito_local.marcador_mas_probable == (1, 0)
+
+    def test_acotar_rho_factible_garantiza_factores_positivos(self) -> None:
+        # Caso extremo positivo: lambda_h * lambda_a * rho > 1 sin acotar
+        rho_pos = acotar_rho_factible(3.0, 2.0, 0.35)
+        assert rho_pos < 1.0 / 6.0
+        res_pos = calcular_matriz_poisson(3.0, 2.0, rho=rho_pos)
+        assert math.isclose(sum(res_pos.probs_1x2), 1.0, abs_tol=1e-12)
+
+        # Caso extremo negativo: 1 + lambda_h * rho < 0 sin acotar
+        rho_neg = acotar_rho_factible(4.0, 1.2, -0.35)
+        assert rho_neg > -1.0 / 4.0
+        res_neg = calcular_matriz_poisson(4.0, 1.2, rho=rho_neg)
+        assert math.isclose(sum(res_neg.probs_1x2), 1.0, abs_tol=1e-12)
+
+        # rho == 0 permanece exacto
+        assert acotar_rho_factible(2.5, 1.5, 0.0) == 0.0
 
 
 class TestContratosPydantic:

@@ -29,6 +29,7 @@ from modelo.ajuste import (
     TAU_DEFAULT,
     ResultadoPoisson,
     TasasAjustadas,
+    acotar_rho_factible,
     ajustar_snapshot,
     calcular_matriz_poisson,
 )
@@ -185,17 +186,27 @@ def generar_y_congelar_snapshot(
     ruta_guardada = store.save_snapshot(snapshot) if store is not None else None
 
     tasas = ajustar_snapshot(snapshot, tau=tau, kappa=kappa, alpha_xi=alpha_xi)
+    rho_base = acotar_rho_factible(
+        snapshot.lambda_h_base,
+        snapshot.lambda_a_base,
+        pred_base_rates.rho,
+    )
+    rho_adj = acotar_rho_factible(
+        tasas.lambda_h_adj,
+        tasas.lambda_a_adj,
+        pred_base_rates.rho,
+    )
     pred_base = calcular_matriz_poisson(
         snapshot.lambda_h_base,
         snapshot.lambda_a_base,
         max_goals=max_goals,
-        rho=pred_base_rates.rho,
+        rho=rho_base,
     )
     pred_adj = calcular_matriz_poisson(
         tasas.lambda_h_adj,
         tasas.lambda_a_adj,
         max_goals=max_goals,
-        rho=pred_base_rates.rho,
+        rho=rho_adj,
     )
 
     return ResultadoShadowSnapshot(

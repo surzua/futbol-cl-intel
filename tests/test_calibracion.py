@@ -319,3 +319,68 @@ class TestAblacionMultimodal:
                 away_goals=0,
                 snapshot_t24h=snap_45,
             )
+
+    def test_calibracion_y_ablacion_resisten_rho_extremo_y_subconjunto_parcial_cuotas(self) -> None:
+        kickoff = datetime(2026, 7, 1, 20, 0, tzinfo=UTC)
+        # Partido 1: con cuotas y rho positivo cercano al borde cuando alpha_xi crece
+        snap_1 = MatchSnapshot(
+            match_id="M-CUOTA",
+            horizonte=HorizonteSnapshot.T_45M,
+            cutoff_ts=kickoff - timedelta(minutes=45),
+            kickoff_ts=kickoff,
+            lambda_h_base=2.2,
+            lambda_a_base=1.5,
+            delta_xi_a_def=-0.45,
+            s_news_h=0.8,
+        )
+        # Partido 2: SIN cuotas y con error muy grande en baseline para separar subconjuntos
+        snap_2 = MatchSnapshot(
+            match_id="M-SIN-CUOTA",
+            horizonte=HorizonteSnapshot.T_45M,
+            cutoff_ts=kickoff + timedelta(days=1) - timedelta(minutes=45),
+            kickoff_ts=kickoff + timedelta(days=1),
+            lambda_h_base=3.0,
+            lambda_a_base=0.3,
+        )
+        reg_1 = RegistroEvaluacionMultimodal(
+            match_id="M-CUOTA",
+            kickoff_ts=kickoff,
+            home_goals=2,
+            away_goals=1,
+            rho=0.28,
+            snapshot_t45m=snap_1,
+            cuotas_1x2=(1.70, 3.80, 4.80),
+        )
+        reg_2 = RegistroEvaluacionMultimodal(
+            match_id="M-SIN-CUOTA",
+            kickoff_ts=kickoff + timedelta(days=1),
+            home_goals=0,
+            away_goals=2,
+            rho=0.0,
+            snapshot_t45m=snap_2,
+            cuotas_1x2=None,
+        )
+
+        # La calibración no debe fallar incluso si L-BFGS-B explora alpha_xi alto con rho=0.28
+        cal = calibrar_hiperparametros_ajuste([reg_1, reg_2])
+        assert math.isfinite(cal.log_loss_calibrado)
+
+        # En ablación, delta_ll_mercado_potencia_vs_base debe medirse SOLO sobre reg_1
+        abl = ejecutar_ablacion_multimodal([reg_1, reg_2])
+        abl_solo_cuotas = ejecutar_ablacion_multimodal([reg_1])
+        assert abl.metricas_mercado_potencia is not None
+        assert abl.delta_ll_mercado_potencia_vs_base is not None
+        assert abl_solo_cuotas.delta_ll_mercado_potencia_vs_base is not None
+        assert math.isclose(
+            abl.delta_ll_mercado_potencia_vs_base,
+            abl_solo_cuotas.delta_ll_mercado_potencia_vs_base,
+            abs_tol=1e-12,
+        )
+        # No debe coincidir con (ll_mkt - ll_base_total) porque reg_2 distorsiona baseline total
+        assert not math.isclose(
+            abl.delta_ll_mercado_potencia_vs_base,
+            abl.metricas_mercado_potencia.log_loss - abl.metricas_baseline.log_loss,
+            abs_tol=1e-3,
+        )
+        tabla = formatear_reporte_ablacion_multimodal(abl)
+        assert f"{abl.delta_ll_mercado_potencia_vs_base:+.4f}" in tabla

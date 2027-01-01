@@ -1,5 +1,8 @@
 name: Freeze Snapshots (Shadow Mode)
 
+# Se dispara en cadena tras Extract News (incluso si Extract News falló por error transitorio
+# de LLM, usando los eventos ya persistidos en data-shadow) y también de forma independiente
+# vía workflow_dispatch (recomendado: cron-job.org cada 20-30 min en días de fecha para T-45m).
 on:
   workflow_run:
     workflows: ["Extract News (LLM Shadow Mode)"]
@@ -40,7 +43,7 @@ jobs:
   freeze:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success'
+      github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout código (main)
