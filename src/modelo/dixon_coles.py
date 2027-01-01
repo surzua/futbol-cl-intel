@@ -24,11 +24,11 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import minimize
 
-from ingesta.catalogo import buscar_equipo
+from ingesta.catalogo import obtener_factores_partido
 from modelo.ajuste import ResultadoPoisson, acotar_rho_factible, calcular_matriz_poisson
 
-XI_DEFAULT: float = 0.0018  # Vida media aproximada de ~385 días (1 temporada)
-L2_REG_DEFAULT: float = 1e-3
+XI_DEFAULT: float = 0.003  # Vida media aproximada de ~231 días (alta rotación anual en Chile)
+L2_REG_DEFAULT: float = 8.0  # Regularización L2 calibrada en walk-forward 2022–2026
 RHO_BOUNDS_DEFAULT: tuple[float, float] = (-0.35, 0.35)
 _TAU_MIN_ESTABLE: float = 1e-9
 
@@ -46,6 +46,7 @@ class PartidoHistorico:
     away_xg: float | None = None
     altitud_alta: bool | None = None
     superficie_sintetica: bool | None = None
+    estadio: str | None = None
 
     def __post_init__(self) -> None:
         if not self.home_team.strip() or not self.away_team.strip():
@@ -94,16 +95,20 @@ _acotar_rho_factible = acotar_rho_factible
 
 
 def _resolver_factores_partido(partido: PartidoHistorico) -> tuple[bool, bool]:
-    """Obtiene `(altitud_alta, superficie_sintetica)` usando el partido o el catálogo chileno."""
+    """Obtiene `(altitud_alta, superficie_sintetica)` usando estadio real o catálogo del club."""
     alt = partido.altitud_alta
     sint = partido.superficie_sintetica
     if alt is None or sint is None:
-        club = buscar_equipo(partido.home_team)
-        if club is not None:
+        factores = obtener_factores_partido(
+            partido.home_team,
+            estadio=partido.estadio,
+            fecha=partido.fecha,
+        )
+        if factores is not None:
             if alt is None:
-                alt = club.es_altura
+                alt = factores.es_altura
             if sint is None:
-                sint = club.es_sintetico
+                sint = factores.es_sintetico
     return (bool(alt) if alt is not None else False, bool(sint) if sint is not None else False)
 
 
@@ -461,6 +466,8 @@ class DixonColesModel:
         *,
         altitud_alta: bool | None = None,
         superficie_sintetica: bool | None = None,
+        estadio: str | None = None,
+        fecha: date | datetime | None = None,
         fallback_promedio: bool = False,
     ) -> DixonColesPrediction:
         """Predice tasas base `(lambda_h_base, lambda_a_base, rho)` para un enfrentamiento."""
@@ -476,12 +483,16 @@ class DixonColesModel:
             alt = altitud_alta
             sint = superficie_sintetica
             if alt is None or sint is None:
-                club = buscar_equipo(home_team)
-                if club is not None:
+                factores = obtener_factores_partido(
+                    home_team,
+                    estadio=estadio,
+                    fecha=fecha,
+                )
+                if factores is not None:
                     if alt is None:
-                        alt = club.es_altura
+                        alt = factores.es_altura
                     if sint is None:
-                        sint = club.es_sintetico
+                        sint = factores.es_sintetico
             if alt:
                 log_lam_h += self.theta_altitud
             if sint:
@@ -507,6 +518,8 @@ class DixonColesModel:
         max_goals: int = 10,
         altitud_alta: bool | None = None,
         superficie_sintetica: bool | None = None,
+        estadio: str | None = None,
+        fecha: date | datetime | None = None,
         fallback_promedio: bool = False,
     ) -> ResultadoPoisson:
         """Predice la matriz de marcadores y probabilidades 1X2 aplicando la corrección `rho`."""
@@ -515,6 +528,8 @@ class DixonColesModel:
             away_team,
             altitud_alta=altitud_alta,
             superficie_sintetica=superficie_sintetica,
+            estadio=estadio,
+            fecha=fecha,
             fallback_promedio=fallback_promedio,
         )
         return calcular_matriz_poisson(

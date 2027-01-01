@@ -11,9 +11,11 @@ Resuelve dos problemas clave del dominio documentados en `docs/IDEA_PROYECTO.md`
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import date, datetime
 from enum import StrEnum
 
 UMBRAL_ALTITUD_ALTA_M: int = 2000
+_FECHA_SINTETICO_CLARO_ARENA = date(2025, 8, 1)
 
 
 class SuperficieEstadio(StrEnum):
@@ -53,13 +55,39 @@ class ClubInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class EstadioInfo:
+    """Metadatos estructurales de un estadio chileno (altitud y superficie)."""
+
+    stadium_id: str
+    nombre_oficial: str
+    ciudad: str
+    altitud_m: int
+    superficie: SuperficieEstadio
+    aliases: tuple[str, ...] = ()
+    sintetico_desde: date | None = None
+
+    @property
+    def es_altura(self) -> bool:
+        """True si el recinto supera el umbral estructural de altitud (>= 2000 m)."""
+        return self.altitud_m >= UMBRAL_ALTITUD_ALTA_M
+
+    def es_sintetico_en(self, fecha: date | datetime | None = None) -> bool:
+        """True si el estadio contaba con césped sintético en la fecha dada."""
+        if self.sintetico_desde is not None and fecha is not None:
+            fecha_dia = fecha.date() if isinstance(fecha, datetime) else fecha
+            return fecha_dia >= self.sintetico_desde
+        return self.superficie == SuperficieEstadio.SINTETICA
+
+
+@dataclass(frozen=True, slots=True)
 class FactoresLocales:
-    """Factores estructurales asociados a la localía de un partido en Chile."""
+    """Factores estructurales asociados a la localía o recinto de un partido en Chile."""
 
     team_id: str
     altitud_m: int
     es_altura: bool
     es_sintetico: bool
+    estadio: str | None = None
 
 
 _CLUBES_BASE: tuple[ClubInfo, ...] = (
@@ -109,7 +137,7 @@ _CLUBES_BASE: tuple[ClubInfo, ...] = (
         estadio="Claro Arena",
         ciudad="Santiago",
         altitud_m=920,
-        superficie=SuperficieEstadio.NATURAL,
+        superficie=SuperficieEstadio.SINTETICA,
         es_grande=True,
         aliases=(
             "Universidad Católica",
@@ -396,6 +424,253 @@ _CLUBES_BASE: tuple[ClubInfo, ...] = (
 )
 
 
+_ESTADIOS_BASE: tuple[EstadioInfo, ...] = (
+    EstadioInfo(
+        stadium_id="monumental",
+        nombre_oficial="Estadio Monumental David Arellano",
+        ciudad="Santiago",
+        altitud_m=580,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Estadio Monumental", "Monumental David Arellano"),
+    ),
+    EstadioInfo(
+        stadium_id="nacional",
+        nombre_oficial="Estadio Nacional Julio Martínez Prádanos",
+        ciudad="Santiago",
+        altitud_m=570,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Estadio Nacional", "Nacional Julio Martínez Prádanos"),
+    ),
+    EstadioInfo(
+        stadium_id="claro_arena",
+        nombre_oficial="Claro Arena",
+        ciudad="Santiago",
+        altitud_m=920,
+        superficie=SuperficieEstadio.SINTETICA,
+        aliases=(
+            "Estadio Claro Arena",
+            "Estadio San Carlos de Apoquindo",
+            "San Carlos de Apoquindo",
+        ),
+        sintetico_desde=_FECHA_SINTETICO_CLARO_ARENA,
+    ),
+    EstadioInfo(
+        stadium_id="el_cobre",
+        nombre_oficial="Estadio El Cobre",
+        ciudad="El Salvador",
+        altitud_m=2300,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("El Cobre", "Estadio El Cobre de El Salvador"),
+    ),
+    EstadioInfo(
+        stadium_id="zorros_del_desierto",
+        nombre_oficial="Estadio Zorros del Desierto",
+        ciudad="Calama",
+        altitud_m=2260,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Zorros del Desierto", "Estadio Municipal Zorros del Desierto"),
+    ),
+    EstadioInfo(
+        stadium_id="la_cisterna",
+        nombre_oficial="Estadio Municipal de La Cisterna",
+        ciudad="Santiago",
+        altitud_m=580,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Municipal de La Cisterna", "La Cisterna"),
+    ),
+    EstadioInfo(
+        stadium_id="santa_laura",
+        nombre_oficial="Estadio Santa Laura",
+        ciudad="Santiago",
+        altitud_m=560,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Estadio Santa Laura-Universidad SEK", "Santa Laura"),
+    ),
+    EstadioInfo(
+        stadium_id="la_florida",
+        nombre_oficial="Estadio Bicentenario de La Florida",
+        ciudad="Santiago",
+        altitud_m=630,
+        superficie=SuperficieEstadio.SINTETICA,
+        aliases=(
+            "Estadio Municipal de La Florida",
+            "Bicentenario de La Florida",
+            "Estadio Bicentenario Municipal de La Florida",
+        ),
+    ),
+    EstadioInfo(
+        stadium_id="nicolas_chahuan",
+        nombre_oficial="Estadio Municipal Nicolás Chahuán Nazar",
+        ciudad="La Calera",
+        altitud_m=185,
+        superficie=SuperficieEstadio.SINTETICA,
+        aliases=(
+            "Estadio Municipal Nicolás Chahuán",
+            "Nicolás Chahuán Nazar",
+            "Nicolás Chahuán",
+        ),
+    ),
+    EstadioInfo(
+        stadium_id="sausalito",
+        nombre_oficial="Estadio Sausalito",
+        ciudad="Viña del Mar",
+        altitud_m=45,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Sausalito",),
+    ),
+    EstadioInfo(
+        stadium_id="francisco_sanchez_rumoroso",
+        nombre_oficial="Estadio Francisco Sánchez Rumoroso",
+        ciudad="Coquimbo",
+        altitud_m=30,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Francisco Sánchez Rumoroso", "Estadio Municipal Francisco Sánchez Rumoroso"),
+    ),
+    EstadioInfo(
+        stadium_id="huachipato_cap",
+        nombre_oficial="Estadio Huachipato-CAP Acero",
+        ciudad="Talcahuano",
+        altitud_m=15,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Estadio CAP", "CAP Acero", "Estadio CAP-Acero"),
+    ),
+    EstadioInfo(
+        stadium_id="nelson_oyarzun",
+        nombre_oficial="Estadio Municipal Nelson Oyarzún Arenas",
+        ciudad="Chillán",
+        altitud_m=125,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=(
+            "Estadio Municipal Oyarzún Arenas",
+            "Nelson Oyarzún Arenas",
+            "Estadio Bicentenario Municipal Nelson Oyarzún",
+        ),
+    ),
+    EstadioInfo(
+        stadium_id="el_teniente",
+        nombre_oficial="Estadio El Teniente",
+        ciudad="Rancagua",
+        altitud_m=500,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("El Teniente", "Estadio El Teniente de Rancagua"),
+    ),
+    EstadioInfo(
+        stadium_id="tierra_de_campeones",
+        nombre_oficial="Estadio Tierra de Campeones",
+        ciudad="Iquique",
+        altitud_m=15,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=(
+            "Estadio Tierra de Campeones Ramón Estay Saavedra",
+            "Estadio Tierra de Campeones (old)",
+            "Tierra de Campeones",
+        ),
+    ),
+    EstadioInfo(
+        stadium_id="luis_valenzuela_hermosilla",
+        nombre_oficial="Estadio Luis Valenzuela Hermosilla",
+        ciudad="Copiapó",
+        altitud_m=390,
+        superficie=SuperficieEstadio.SINTETICA,
+        aliases=("Luis Valenzuela Hermosilla",),
+    ),
+    EstadioInfo(
+        stadium_id="la_portada",
+        nombre_oficial="Estadio La Portada",
+        ciudad="La Serena",
+        altitud_m=30,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("La Portada", "Estadio La Portada de La Serena"),
+    ),
+    EstadioInfo(
+        stadium_id="lucio_farina",
+        nombre_oficial="Estadio Municipal Lucio Fariña Fernández",
+        ciudad="Quillota",
+        altitud_m=130,
+        superficie=SuperficieEstadio.SINTETICA,
+        aliases=("Estadio Lucio Fariña Fernández", "Lucio Fariña Fernández", "Lucio Fariña"),
+    ),
+    EstadioInfo(
+        stadium_id="la_granja",
+        nombre_oficial="Estadio La Granja",
+        ciudad="Curicó",
+        altitud_m=210,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("La Granja", "Estadio Bicentenario La Granja"),
+    ),
+    EstadioInfo(
+        stadium_id="luis_navarro_aviles",
+        nombre_oficial="Estadio Municipal Luis Navarro Avilés",
+        ciudad="San Bernardo",
+        altitud_m=570,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Luis Navarro Avilés",),
+    ),
+    EstadioInfo(
+        stadium_id="calvo_y_bascunan",
+        nombre_oficial="Estadio Regional Calvo y Bascuñán",
+        ciudad="Antofagasta",
+        altitud_m=40,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=(
+            "Estadio Bicentenario Calvo y Bascuñán",
+            "Calvo y Bascuñán",
+        ),
+    ),
+    EstadioInfo(
+        stadium_id="elias_figueroa",
+        nombre_oficial="Estadio Elías Figueroa Brander",
+        ciudad="Valparaíso",
+        altitud_m=60,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Elías Figueroa Brander", "Estadio Playa Ancha"),
+    ),
+    EstadioInfo(
+        stadium_id="ester_roa",
+        nombre_oficial="Estadio Ester Roa Rebolledo",
+        ciudad="Concepción",
+        altitud_m=15,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=(
+            "Estadio Municipal Alcaldesa Ester Roa Rebolledo",
+            "Ester Roa Rebolledo",
+        ),
+    ),
+    EstadioInfo(
+        stadium_id="roberto_bravo",
+        nombre_oficial="Estadio Municipal Roberto Bravo Santibáñez",
+        ciudad="Melipilla",
+        altitud_m=170,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Roberto Bravo Santibáñez",),
+    ),
+    EstadioInfo(
+        stadium_id="jorge_silva_valenzuela",
+        nombre_oficial="Estadio Municipal Jorge Silva Valenzuela",
+        ciudad="San Fernando",
+        altitud_m=340,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Jorge Silva Valenzuela",),
+    ),
+    EstadioInfo(
+        stadium_id="la_pintana",
+        nombre_oficial="Estadio Municipal de La Pintana",
+        ciudad="Santiago",
+        altitud_m=620,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Municipal de La Pintana",),
+    ),
+    EstadioInfo(
+        stadium_id="fiscal_talca",
+        nombre_oficial="Estadio Fiscal de Talca",
+        ciudad="Talca",
+        altitud_m=105,
+        superficie=SuperficieEstadio.NATURAL,
+        aliases=("Estadio Fiscal", "Estadio Bicentenario Fiscal de Talca"),
+    ),
+)
+
+
 def normalizar_clave_equipo(nombre: str) -> str:
     """Normaliza un nombre de equipo a una clave ASCII en minúsculas sin acentos ni puntuación."""
     sin_apostrofes = re.sub(r"['’`]", "", nombre)
@@ -432,7 +707,44 @@ def _construir_indices(
     return por_id, por_alias
 
 
+def _construir_indices_estadios(
+    estadios: tuple[EstadioInfo, ...],
+) -> tuple[dict[str, EstadioInfo], dict[str, EstadioInfo]]:
+    por_id: dict[str, EstadioInfo] = {}
+    por_alias: dict[str, EstadioInfo] = {}
+
+    for est in estadios:
+        if est.stadium_id in por_id:
+            raise ValueError(f"stadium_id duplicado en el catálogo: {est.stadium_id!r}")
+        por_id[est.stadium_id] = est
+
+        for raw in (est.stadium_id, est.nombre_oficial, *est.aliases):
+            clave = normalizar_clave_equipo(raw)
+            if not clave:
+                continue
+            existente = por_alias.get(clave)
+            if existente is not None and existente.stadium_id != est.stadium_id:
+                raise ValueError(
+                    f"Colisión de alias de estadio {raw!r} (clave={clave!r}) entre "
+                    f"{existente.stadium_id!r} y {est.stadium_id!r}."
+                )
+            por_alias[clave] = est
+
+    return por_id, por_alias
+
+
 CATALOGO_CLUBES, _INDICE_ALIAS = _construir_indices(_CLUBES_BASE)
+CATALOGO_ESTADIOS, _INDICE_ESTADIOS = _construir_indices_estadios(_ESTADIOS_BASE)
+
+
+def buscar_estadio(nombre: str | None) -> EstadioInfo | None:
+    """Busca un estadio chileno por `stadium_id`, nombre oficial o alias ESPN/prensa."""
+    if not isinstance(nombre, str):
+        return None
+    clave = normalizar_clave_equipo(nombre)
+    if not clave:
+        return None
+    return _INDICE_ESTADIOS.get(clave)
 
 
 def buscar_equipo(nombre: str) -> ClubInfo | None:
@@ -466,7 +778,45 @@ def obtener_factores_locales(home_team: str) -> FactoresLocales:
         altitud_m=club.altitud_m,
         es_altura=club.es_altura,
         es_sintetico=club.es_sintetico,
+        estadio=club.estadio,
     )
+
+
+def obtener_factores_partido(
+    home_team: str,
+    *,
+    estadio: str | None = None,
+    fecha: date | datetime | None = None,
+) -> FactoresLocales | None:
+    """Resuelve altitud y superficie usando el estadio real del partido si está registrado.
+
+    Si `estadio` es `None` o no existe en `CATALOGO_ESTADIOS`, cae al estadio habitual
+    del club local (`buscar_equipo(home_team)`). Considera transiciones históricas de
+    superficie (ej. Claro Arena / San Carlos de Apoquindo desde agosto de 2025).
+    """
+    club = buscar_equipo(home_team)
+    est_info = buscar_estadio(estadio) if estadio else None
+    if est_info is None and club is not None:
+        est_info = buscar_estadio(club.estadio)
+
+    if est_info is not None:
+        return FactoresLocales(
+            team_id=club.team_id if club is not None else est_info.stadium_id,
+            altitud_m=est_info.altitud_m,
+            es_altura=est_info.es_altura,
+            es_sintetico=est_info.es_sintetico_en(fecha),
+            estadio=est_info.nombre_oficial,
+        )
+
+    if club is not None:
+        return FactoresLocales(
+            team_id=club.team_id,
+            altitud_m=club.altitud_m,
+            es_altura=club.es_altura,
+            es_sintetico=club.es_sintetico,
+            estadio=club.estadio,
+        )
+    return None
 
 
 def listar_clubes() -> tuple[ClubInfo, ...]:

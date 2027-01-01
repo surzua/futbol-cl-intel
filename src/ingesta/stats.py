@@ -234,6 +234,7 @@ class RegistroPartido:
             away_goals=self.away_goals,
             home_xg=self.home_xg,
             away_xg=self.away_xg,
+            estadio=self.estadio,
         )
 
     def a_dict(self) -> dict[str, Any]:

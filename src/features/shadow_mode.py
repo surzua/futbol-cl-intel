@@ -96,6 +96,7 @@ def generar_y_congelar_snapshot(
     plantel_a: Sequence[PerfilJugadorXI] = (),
     planilla_confirmada_h: Sequence[str] | None = None,
     planilla_confirmada_a: Sequence[str] | None = None,
+    estadio: str | None = None,
     store: TemporalFeatureStore | None = None,
     evitar_doble_conteo_xi: bool = True,
     strict_cutoff: bool = True,
@@ -121,6 +122,8 @@ def generar_y_congelar_snapshot(
     pred_base_rates = modelo_base.predict_rates(
         home_canon,
         away_canon,
+        estadio=estadio,
+        fecha=kickoff_utc,
         fallback_promedio=True,
     )
 

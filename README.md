@@ -71,13 +71,13 @@ Validación cronológica estrictamente fuera de muestra (`make benchmark`) sobre
 
 | Modelo | Partidos ($N$) | Log-Loss | Brier Score | RPS | Accuracy | $\Delta$ LL vs Uniforme | $\Delta$ LL vs Mercado |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `dixon_coles_base` | 960 | **1.0489** | 0.6283 | 0.2277 | 46.9% | **-0.0497** | **+0.0384** |
-| `dixon_coles_factores_cl` | 960 | 1.0490 | **0.6279** | **0.2276** | 46.7% | **-0.0497** | +0.0387 |
+| `dixon_coles_base` | 960 | 1.0369 | 0.6228 | 0.2250 | 47.7% | -0.0617 | +0.0260 |
+| `dixon_coles_factores_cl` | 960 | **1.0364** | **0.6224** | **0.2248** | 47.4% | **-0.0622** | **+0.0257** |
 | `uniforme_1x2` | 960 | 1.0986 | 0.6667 | 0.2408 | 46.3% | +0.0000 | N/A |
 | `mercado_devig_potencia` | 942 | **1.0127** | **0.6060** | **0.2158** | **51.0%** | -0.0859 | +0.0000 |
 | `mercado_devig_proporcional` | 942 | 1.0146 | 0.6075 | 0.2163 | 51.0% | -0.0840 | +0.0019 |
 
-> *Lectura empírica:* el método de potencia supera al proporcional (`1.0127` vs `1.0146`), confirmando corrección de sesgo *favorite-longshot*, y fija un techo exigente (`+0.0384` Log-Loss sobre Dixon-Coles puro) para evaluar el aporte real de $\delta_{\text{XI}}$, xG y noticias en Fases 5 y 6.
+> *Lectura empírica:* regularizar `DixonColesModel` (`xi=0.003`, `l2_reg=8.0`) y resolver altitud/superficie por **estadio real** redujo el Log-Loss de `1.0489` a `1.0364` (recortando ~33% de la brecha contra el mercado de cierre, donde `dixon_coles_factores_cl` supera al modelo base en Log-Loss, Brier y RPS). El método de potencia sigue superando al proporcional (`1.0127` vs `1.0146`) y fija el techo exigente (`+0.0257`) para evaluar el aporte real de $\delta_{\text{XI}}$, xG y noticias en Fases 5 y 6.
 
 ---
 

@@ -612,6 +612,7 @@ def ejecutar_ciclo_shadow(
                 plantel_a=planteles.get(fx.away_team, ()),
                 planilla_confirmada_h=plan_h,
                 planilla_confirmada_a=plan_a,
+                estadio=fx.estadio,
                 store=None if dry_run else store,
                 strict_cutoff=True,
                 alpha_xi=alpha_xi,

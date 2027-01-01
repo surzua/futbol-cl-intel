@@ -152,12 +152,16 @@ def ejecutar_walk_forward(
                 pred_rates = modelo_actual.predict_rates(
                     p.home_team,
                     p.away_team,
+                    estadio=p.estadio,
+                    fecha=p.fecha_utc,
                     fallback_promedio=True,
                 )
                 dist = modelo_actual.predict_poisson(
                     p.home_team,
                     p.away_team,
                     max_goals=max_goals,
+                    estadio=p.estadio,
+                    fecha=p.fecha_utc,
                     fallback_promedio=True,
                 )
                 p_mkt_pow = (
@@ -251,6 +255,54 @@ def ejecutar_walk_forward(
         metricas_por_temporada=metricas_por_temporada,
         delta_log_loss_vs_uniforme=metricas_modelo.log_loss - metricas_uniforme.log_loss,
         delta_log_loss_vs_mercado=delta_vs_mercado,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ResultadoSeleccionHiperparametros:
+    """Resultado de una búsqueda en grilla cronológica sin *leakage* para `(xi, l2_reg)`."""
+
+    mejor_xi: float
+    mejor_l2_reg: float
+    mejor_log_loss: float
+    candidatos: tuple[tuple[float, float, float], ...]
+
+
+def seleccionar_hiperparametros_walk_forward(
+    partidos: Sequence[RegistroPartido],
+    *,
+    grilla_xi: Sequence[float] = (0.0018, 0.003, 0.004),
+    grilla_l2: Sequence[float] = (1.0, 4.0, 8.0, 12.0),
+    min_partidos_entrenamiento: int = 240,
+    fecha_inicio_eval: date | datetime | None = None,
+    reentrenar_cada_dias: int = 7,
+    usar_factores_locales: bool = False,
+) -> ResultadoSeleccionHiperparametros:
+    """Evalúa una grilla `(xi, l2_reg)` en *walk-forward* estricto y elige el menor Log-Loss."""
+    if not grilla_xi or not grilla_l2:
+        raise ValueError("grilla_xi y grilla_l2 deben contener al menos un valor.")
+
+    evaluaciones: list[tuple[float, float, float]] = []
+    for xi_val in grilla_xi:
+        for l2_val in grilla_l2:
+            res = ejecutar_walk_forward(
+                partidos,
+                min_partidos_entrenamiento=min_partidos_entrenamiento,
+                fecha_inicio_eval=fecha_inicio_eval,
+                reentrenar_cada_dias=reentrenar_cada_dias,
+                xi=xi_val,
+                l2_reg=l2_val,
+                usar_factores_locales=usar_factores_locales,
+            )
+            evaluaciones.append((float(xi_val), float(l2_val), res.metricas_modelo.log_loss))
+
+    evaluaciones.sort(key=lambda item: (item[2], item[0], item[1]))
+    mejor_xi, mejor_l2, mejor_ll = evaluaciones[0]
+    return ResultadoSeleccionHiperparametros(
+        mejor_xi=mejor_xi,
+        mejor_l2_reg=mejor_l2,
+        mejor_log_loss=mejor_ll,
+        candidatos=tuple(evaluaciones),
     )
 
 

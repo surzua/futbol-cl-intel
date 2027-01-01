@@ -10,6 +10,7 @@ from evaluacion.validacion import (
     ejecutar_ablacion_baseline,
     ejecutar_walk_forward,
     formatear_reporte_walk_forward,
+    seleccionar_hiperparametros_walk_forward,
 )
 from ingesta.stats import RegistroPartido
 from modelo.ajuste import calcular_matriz_poisson
@@ -153,3 +154,20 @@ class TestWalkForward:
         partidos = _generar_dataset_walk_forward(seed=1, n_vueltas=1)
         with pytest.raises(ValueError, match="Se necesitan más de"):
             ejecutar_walk_forward(partidos, min_partidos_entrenamiento=len(partidos))
+
+    def test_seleccion_hiperparametros_walk_forward_ordena_candidatos(self) -> None:
+        partidos = _generar_dataset_walk_forward(seed=19, n_vueltas=4, incluir_cuotas=False)
+        sel = seleccionar_hiperparametros_walk_forward(
+            partidos,
+            grilla_xi=(0.001, 0.003),
+            grilla_l2=(0.5, 4.0),
+            min_partidos_entrenamiento=60,
+            reentrenar_cada_dias=21,
+        )
+        assert len(sel.candidatos) == 4
+        assert sel.mejor_log_loss == sel.candidatos[0][2]
+        assert sel.mejor_xi == sel.candidatos[0][0]
+        assert sel.mejor_l2_reg == sel.candidatos[0][1]
+        assert all(
+            sel.candidatos[i][2] <= sel.candidatos[i + 1][2] for i in range(len(sel.candidatos) - 1)
+        )

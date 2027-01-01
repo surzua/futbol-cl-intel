@@ -4,14 +4,17 @@ import pytest
 
 from ingesta.catalogo import (
     CATALOGO_CLUBES,
+    CATALOGO_ESTADIOS,
     UMBRAL_ALTITUD_ALTA_M,
     EquipoNoEncontradoError,
     SuperficieEstadio,
     buscar_equipo,
+    buscar_estadio,
     listar_clubes,
     normalizar_clave_equipo,
     normalizar_nombre_equipo,
     obtener_factores_locales,
+    obtener_factores_partido,
     resolver_equipo,
 )
 
@@ -96,3 +99,44 @@ class TestFactoresEstructuralesChile:
         assert len(clubes) == len(CATALOGO_CLUBES)
         grandes = {c.team_id for c in clubes if c.es_grande}
         assert grandes == {"colo_colo", "u_de_chile", "u_catolica"}
+
+    def test_resolucion_por_estadio_real_y_transicion_claro_arena(self) -> None:
+        from datetime import date
+
+        assert len(CATALOGO_ESTADIOS) >= 25
+        # Alias ESPN del estadio sintético de La Calera
+        est_calera = buscar_estadio("Estadio Municipal Nicolás Chahuán")
+        assert est_calera is not None
+        assert est_calera.es_sintetico_en() is True
+
+        # Everton (pasto natural habitual) jugando de local en La Calera (sintético)
+        fac_everton_calera = obtener_factores_partido(
+            "Everton",
+            estadio="Estadio Municipal Nicolás Chahuán",
+        )
+        assert fac_everton_calera is not None
+        assert fac_everton_calera.es_sintetico is True
+        assert fac_everton_calera.es_altura is False
+
+        # Limache (sintético habitual) jugando en Valparaíso (pasto natural)
+        fac_limache_valpo = obtener_factores_partido(
+            "Deportes Limache",
+            estadio="Estadio Elías Figueroa Brander",
+        )
+        assert fac_limache_valpo is not None
+        assert fac_limache_valpo.es_sintetico is False
+
+        # Claro Arena / San Carlos de Apoquindo: natural hasta 2022, sintético desde agosto 2025
+        fac_uc_2022 = obtener_factores_partido(
+            "Universidad Católica",
+            estadio="Claro Arena",
+            fecha=date(2022, 5, 1),
+        )
+        fac_uc_2026 = obtener_factores_partido(
+            "Universidad Católica",
+            estadio="Estadio San Carlos de Apoquindo",
+            fecha=date(2026, 3, 15),
+        )
+        assert fac_uc_2022 is not None and fac_uc_2022.es_sintetico is False
+        assert fac_uc_2026 is not None and fac_uc_2026.es_sintetico is True
+        assert obtener_factores_locales("Universidad Católica").es_sintetico is True

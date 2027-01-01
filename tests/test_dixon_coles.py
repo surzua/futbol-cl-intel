@@ -229,6 +229,19 @@ class TestAjusteYPrediccionDixonColes:
         pred_sin_altura = modelo.predict_rates("Cobresal", "Everton", altitud_alta=False)
         assert pred_altura.lambda_h_base > pred_sin_altura.lambda_h_base
 
+        # Estadio alternativo en altura cambia la tasa incluso para un local de costa
+        pred_everton_sausalito = modelo.predict_rates(
+            "Everton",
+            "Huachipato",
+            estadio="Estadio Sausalito",
+        )
+        pred_everton_el_cobre = modelo.predict_rates(
+            "Everton",
+            "Huachipato",
+            estadio="Estadio El Cobre",
+        )
+        assert pred_everton_el_cobre.lambda_h_base > pred_everton_sausalito.lambda_h_base
+
     def test_anti_leakage_y_fallback_recien_ascendido(self) -> None:
         partidos = _generar_liga_sintetica(seed=11, n_vueltas=2)
         fecha_corte_pasada = date(2024, 2, 10)
