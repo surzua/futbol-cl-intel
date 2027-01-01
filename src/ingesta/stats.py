@@ -35,6 +35,14 @@ ESPN_CHI1_SCOREBOARD_URL: str = (
     "https://site.api.espn.com/apis/site/v2/sports/soccer/chi.1/scoreboard"
 )
 ESPN_CHI1_SUMMARY_URL: str = "https://site.api.espn.com/apis/site/v2/sports/soccer/chi.1/summary"
+ESPN_COPAS_LEAGUES: tuple[str, ...] = (
+    "conmebol.libertadores",
+    "conmebol.sudamericana",
+    "chi.cup",
+)
+_ESPN_LEAGUE_SCOREBOARD_TEMPLATE: str = (
+    "https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard"
+)
 _USER_AGENT: str = "futbol-cl-intel/0.1 (+https://github.com/surzua/futbol-cl-intel)"
 _ESTADOS_FINALIZADOS: frozenset[str] = frozenset(
     {"STATUS_FULL_TIME", "STATUS_FINAL", "STATUS_FINAL_AET", "STATUS_FINAL_PEN"}
@@ -67,6 +75,85 @@ _CSV_COLUMNS: tuple[str, ...] = (
 
 class StatsConnector(Protocol):
     """Contrato base para conectores de datos estructurados (ESPN, API-Football, FBref, etc.)."""
+
+    def fetch_cup_match_dates(
+        self,
+        seasons: Sequence[int],
+        *,
+        leagues: Sequence[str] = ESPN_COPAS_LEAGUES,
+        usar_cache: bool = True,
+    ) -> list[tuple[datetime, str]]:
+        """Retorna `(fecha_utc, equipo_canonico)` de partidos de copas disputados por clubes CL.
+
+        Consulta de forma tolerante a fallos las copas internacionales y Copa Chile en ESPN
+        (`conmebol.libertadores`, `conmebol.sudamericana`, `chi.cup`) con caché local por año
+        para enriquecer la variable de congestión/descanso sin fallar si una copa no está
+        disponible.
+        """
+        eventos_clubes: list[tuple[datetime, str]] = []
+        vistos: set[tuple[str, str]] = set()
+
+        for league in leagues:
+            slug = league.replace(".", "_")
+            for season in sorted({int(s) for s in seasons}):
+                ruta = (
+                    self.cache_dir / f"espn_{slug}_{season}.json"
+                    if self.cache_dir is not None
+                    else None
+                )
+                payload: dict[str, Any] | None = None
+                if usar_cache and ruta is not None and ruta.exists():
+                    try:
+                        payload = json.loads(ruta.read_text(encoding="utf-8"))
+                    except Exception:
+                        payload = None
+                if payload is None:
+                    url = (
+                        f"{_ESPN_LEAGUE_SCOREBOARD_TEMPLATE.format(league=league)}"
+                        f"?dates={season}&limit=500"
+                    )
+                    try:
+                        payload = self._descargar_json(url)
+                        if ruta is not None:
+                            ruta.parent.mkdir(parents=True, exist_ok=True)
+                            ruta.write_text(
+                                json.dumps(payload, ensure_ascii=False),
+                                encoding="utf-8",
+                            )
+                    except Exception:
+                        continue
+
+                for ev in payload.get("events") or []:
+                    if not isinstance(ev, Mapping):
+                        continue
+                    comps = ev.get("competitions") or []
+                    if not comps:
+                        continue
+                    comp = comps[0]
+                    estado = str(comp.get("status", {}).get("type", {}).get("name", ""))
+                    if estado not in _ESTADOS_FINALIZADOS:
+                        continue
+                    raw_date = ev.get("date")
+                    if not raw_date:
+                        continue
+                    try:
+                        dt = _parsear_fecha_espn(str(raw_date))
+                    except ValueError:
+                        continue
+                    ev_id = str(ev.get("id", ""))
+                    for c in comp.get("competitors") or []:
+                        raw_team = str(c.get("team", {}).get("displayName", "")).strip()
+                        club = buscar_equipo(raw_team)
+                        if club is None:
+                            continue
+                        clave = (f"{league}:{ev_id}", club.nombre_oficial)
+                        if clave in vistos:
+                            continue
+                        vistos.add(clave)
+                        eventos_clubes.append((dt, club.nombre_oficial))
+
+        eventos_clubes.sort(key=lambda item: (item[0], item[1]))
+        return eventos_clubes
 
     def fetch_matches(self, season: int) -> list[dict[str, Any]]:
         """Retorna partidos y métricas por equipo de una temporada."""
@@ -246,6 +333,18 @@ class AlineacionPartido:
 
 
 @dataclass(frozen=True, slots=True)
+class EventoDisciplinario:
+    """Tarjeta amarilla o roja extraída de `competitions[0].details` de ESPN."""
+
+    equipo: str
+    jugador: str
+    athlete_id: str | None = None
+    es_roja: bool = False
+    es_amarilla: bool = False
+    minuto: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RegistroPartido:
     """Partido histórico normalizado listo para modelado y validación walk-forward."""
 
@@ -264,6 +363,7 @@ class RegistroPartido:
     away_shots_on_target: int | None = None
     cuotas_1x2: tuple[float, float, float] | None = None
     estadio: str | None = None
+    eventos_disciplinarios: tuple[EventoDisciplinario, ...] = ()
 
     def __post_init__(self) -> None:
         if self.fecha_utc.tzinfo is None or self.fecha_utc.utcoffset() is None:
@@ -456,6 +556,77 @@ def _extraer_tiros_espn(competitor: Mapping[str, Any]) -> tuple[int | None, int 
     return total_shots, shots_on_target
 
 
+def _extraer_eventos_disciplinarios_espn(
+    comp: Mapping[str, Any],
+    *,
+    home_team_id: str,
+    away_team_id: str,
+    home_team: str,
+    away_team: str,
+) -> tuple[EventoDisciplinario, ...]:
+    """Extrae tarjetas rojas y amarillas con `athlete_id` desde `comp['details']`."""
+    details = comp.get("details")
+    if not isinstance(details, list):
+        return ()
+
+    eventos: list[EventoDisciplinario] = []
+    for det in details:
+        if not isinstance(det, Mapping):
+            continue
+        es_roja = bool(det.get("redCard"))
+        es_amarilla = bool(det.get("yellowCard"))
+        if not es_roja and not es_amarilla:
+            continue
+
+        team_obj = det.get("team")
+        tid = str(team_obj.get("id", "")).strip() if isinstance(team_obj, Mapping) else ""
+        if tid == home_team_id:
+            equipo = home_team
+        elif tid == away_team_id:
+            equipo = away_team
+        else:
+            continue
+
+        athletes = det.get("athletesInvolved")
+        if not isinstance(athletes, list) or not athletes:
+            continue
+        ath = athletes[0]
+        if not isinstance(ath, Mapping):
+            continue
+
+        nombre = ""
+        for campo in ("fullName", "displayName", "shortName"):
+            val = ath.get(campo)
+            if isinstance(val, str) and val.strip():
+                nombre = val.strip()
+                break
+        if not nombre:
+            continue
+
+        raw_aid = ath.get("id")
+        aid = str(raw_aid).strip() if raw_aid is not None and str(raw_aid).strip() else None
+
+        minuto: int | None = None
+        clock = det.get("clock")
+        if isinstance(clock, Mapping) and clock.get("value") is not None:
+            try:
+                minuto = max(0, int(round(float(clock["value"]) / 60.0)))
+            except (TypeError, ValueError):
+                minuto = None
+
+        eventos.append(
+            EventoDisciplinario(
+                equipo=equipo,
+                jugador=nombre,
+                athlete_id=aid,
+                es_roja=es_roja,
+                es_amarilla=es_amarilla,
+                minuto=minuto,
+            )
+        )
+    return tuple(eventos)
+
+
 def parsear_eventos_espn(
     payload: Mapping[str, Any],
     *,
@@ -523,6 +694,15 @@ def parsear_eventos_espn(
         venue_name = comp.get("venue", {}).get("fullName")
         h_shots, h_sot = _extraer_tiros_espn(home_data)
         a_shots, a_sot = _extraer_tiros_espn(away_data)
+        home_tid = str(home_data.get("team", {}).get("id", "")).strip()
+        away_tid = str(away_data.get("team", {}).get("id", "")).strip()
+        ev_disc = _extraer_eventos_disciplinarios_espn(
+            comp,
+            home_team_id=home_tid,
+            away_team_id=away_tid,
+            home_team=home_team,
+            away_team=away_team,
+        )
         registros.append(
             RegistroPartido(
                 match_id=match_id,
@@ -538,6 +718,7 @@ def parsear_eventos_espn(
                 away_shots_on_target=a_sot,
                 cuotas_1x2=_extraer_cuotas_espn(comp),
                 estadio=str(venue_name).strip() if venue_name else None,
+                eventos_disciplinarios=ev_disc,
             )
         )
 
@@ -981,6 +1162,85 @@ class ESPNChileConnector:
             ):
                 acumulados[reg.match_id] = reg
         return sorted(acumulados.values(), key=lambda r: (r.fecha_utc, r.match_id))
+
+    def fetch_cup_match_dates(
+        self,
+        seasons: Sequence[int],
+        *,
+        leagues: Sequence[str] = ESPN_COPAS_LEAGUES,
+        usar_cache: bool = True,
+    ) -> list[tuple[datetime, str]]:
+        """Retorna `(fecha_utc, equipo_canonico)` de partidos de copas disputados por clubes CL.
+
+        Consulta de forma tolerante a fallos las copas internacionales y Copa Chile en ESPN
+        (`conmebol.libertadores`, `conmebol.sudamericana`, `chi.cup`) con caché local por año
+        para enriquecer la variable de congestión/descanso sin fallar si una copa no está
+        disponible.
+        """
+        eventos_clubes: list[tuple[datetime, str]] = []
+        vistos: set[tuple[str, str]] = set()
+
+        for league in leagues:
+            slug = league.replace(".", "_")
+            for season in sorted({int(s) for s in seasons}):
+                ruta = (
+                    self.cache_dir / f"espn_{slug}_{season}.json"
+                    if self.cache_dir is not None
+                    else None
+                )
+                payload: dict[str, Any] | None = None
+                if usar_cache and ruta is not None and ruta.exists():
+                    try:
+                        payload = json.loads(ruta.read_text(encoding="utf-8"))
+                    except Exception:
+                        payload = None
+                if payload is None:
+                    url = (
+                        f"{_ESPN_LEAGUE_SCOREBOARD_TEMPLATE.format(league=league)}"
+                        f"?dates={season}&limit=500"
+                    )
+                    try:
+                        payload = self._descargar_json(url)
+                        if ruta is not None:
+                            ruta.parent.mkdir(parents=True, exist_ok=True)
+                            ruta.write_text(
+                                json.dumps(payload, ensure_ascii=False),
+                                encoding="utf-8",
+                            )
+                    except Exception:
+                        continue
+
+                for ev in payload.get("events") or []:
+                    if not isinstance(ev, Mapping):
+                        continue
+                    comps = ev.get("competitions") or []
+                    if not comps:
+                        continue
+                    comp = comps[0]
+                    estado = str(comp.get("status", {}).get("type", {}).get("name", ""))
+                    if estado not in _ESTADOS_FINALIZADOS:
+                        continue
+                    raw_date = ev.get("date")
+                    if not raw_date:
+                        continue
+                    try:
+                        dt = _parsear_fecha_espn(str(raw_date))
+                    except ValueError:
+                        continue
+                    ev_id = str(ev.get("id", ""))
+                    for c in comp.get("competitors") or []:
+                        raw_team = str(c.get("team", {}).get("displayName", "")).strip()
+                        club = buscar_equipo(raw_team)
+                        if club is None:
+                            continue
+                        clave = (f"{league}:{ev_id}", club.nombre_oficial)
+                        if clave in vistos:
+                            continue
+                        vistos.add(clave)
+                        eventos_clubes.append((dt, club.nombre_oficial))
+
+        eventos_clubes.sort(key=lambda item: (item[0], item[1]))
+        return eventos_clubes
 
     def fetch_matches(self, season: int) -> list[dict[str, Any]]:
         """Implementación del contrato `StatsConnector.fetch_matches`."""

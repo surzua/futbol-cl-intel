@@ -7,6 +7,8 @@ Implementa la formulación matemática de docs/IDEA_PROYECTO.md (Sección 4):
 """
 
 import math
+import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,6 +32,28 @@ PESOS_CATEGORIA_DEFAULT: dict[CategoriaEvento, float] = {
     CategoriaEvento.CAMBIO_DT: -0.40,
     CategoriaEvento.CONFLICTO_INSTITUCIONAL: -0.50,
 }
+
+_CAMBIO_DT_PRETEMPORADA_RE = re.compile(
+    r"\b("
+    r"pretemporada|proxima campana|proxima temporada|"
+    r"temporada 20\d{2}|para 20\d{2}|campana 20\d{2}"
+    r")\b",
+    re.IGNORECASE,
+)
+_CAMBIO_DT_CRISIS_RE = re.compile(
+    r"\b(despid\w*|cesad[oa]s?|renunci\w*|interin[oa]s?|desvincul\w*|sale del banco)\b",
+    re.IGNORECASE,
+)
+
+
+def _es_cambio_dt_planificado_pretemporada(evento: NewsEvent) -> bool:
+    """True si un `cambio_dt` corresponde a un nombramiento normal de pretemporada sin crisis."""
+    if evento.categoria != CategoriaEvento.CAMBIO_DT:
+        return False
+    norm = "".join(
+        ch for ch in unicodedata.normalize("NFKD", evento.resumen) if not unicodedata.combining(ch)
+    )
+    return bool(_CAMBIO_DT_PRETEMPORADA_RE.search(norm) and not _CAMBIO_DT_CRISIS_RE.search(norm))
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +140,8 @@ def calcular_score_noticias(
             continue
 
         if evento.c_e == 0:
+            continue
+        if _es_cambio_dt_planificado_pretemporada(evento):
             continue
 
         peso = mapa_pesos.get(evento.categoria, 0.0)

@@ -16,25 +16,31 @@ donde:
 """
 
 import math
+from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import minimize
 
-from ingesta.catalogo import obtener_factores_partido
+from ingesta.catalogo import buscar_equipo, es_estadio_alternativo, obtener_factores_partido
 from modelo.ajuste import ResultadoPoisson, acotar_rho_factible, calcular_matriz_poisson
 
 XI_DEFAULT: float = 0.003  # Vida media aproximada de ~231 días (alta rotación anual en Chile)
 XI_XG_DEFAULT: float = 0.0025  # Decaimiento óptimo calibrado para régimen xG-blended
 L2_REG_DEFAULT: float = 8.0  # Regularización L2 calibrada para goles puros 2022–2026
 L2_REG_XG_DEFAULT: float = 2.5  # Regularización L2 calibrada para régimen xG-blended
-L2_REG_LOCALES_DEFAULT: float = 8.0  # Regularización L2 conservadora para factores de estadio
+L2_REG_LOCALES_DEFAULT: float = 8.0  # Regularización L2 conservadora para factores de contexto
 PRIOR_ASCENDIDO_DEFAULT: float = -0.15  # Prior log-rate para equipos recién ascendidos
+PRIOR_GRANDE_DEFAULT: float = 0.18  # Prior estructural para los 3 clubes grandes (presupuesto)
+L2_ADAPTATIVO_ESCALA_DEFAULT: float = 3.0  # Contracción adicional con pocos partidos efectivos
+L2_ADAPTATIVO_REF_PESO_DEFAULT: float = 8.0  # Masa efectiva de transición del L2 adaptativo
 DESCUENTO_INTER_TEMPORADA_DEFAULT: float = 0.75  # Descuento multiplicativo por salto de año
 PESO_XG_PROD_DEFAULT: float = 0.75  # Peso óptimo de xG proxy en walk-forward 2022–2026
+DIAS_CONGESTION_DEFAULT: float = 4.5  # Umbral de descanso corto (partido entre semana / copas)
+MIN_PARTIDOS_INCENTIVOS_CIERRE: int = 26  # Últimas 4 fechas del torneo de 30 jornadas
 RHO_BOUNDS_DEFAULT: tuple[float, float] = (-0.35, 0.35)
 _TAU_MIN_ESTABLE: float = 1e-9
 
@@ -54,6 +60,10 @@ class PartidoHistorico:
     superficie_sintetica: bool | None = None
     estadio: str | None = None
     season: int | None = None
+    estadio_alternativo: bool | None = None
+    congestion_h: float = 0.0
+    congestion_a: float = 0.0
+    diferencial_incentivos: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.home_team.strip() or not self.away_team.strip():
@@ -67,6 +77,13 @@ class PartidoHistorico:
         for nombre, xg in (("home_xg", self.home_xg), ("away_xg", self.away_xg)):
             if xg is not None and (not math.isfinite(xg) or xg < 0.0):
                 raise ValueError(f"{nombre} debe ser finito y >= 0; recibido {xg}.")
+        for nombre, val in (
+            ("congestion_h", self.congestion_h),
+            ("congestion_a", self.congestion_a),
+            ("diferencial_incentivos", self.diferencial_incentivos),
+        ):
+            if not math.isfinite(val):
+                raise ValueError(f"{nombre} debe ser finito; recibido {val}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,13 +109,259 @@ class RatingEquipo:
         return self.ataque + self.defensa
 
 
+@dataclass(frozen=True, slots=True)
+class ContextoPartidoCausal:
+    """Covariables causales calculadas estrictamente con información previa al partido."""
+
+    congestion_h: float = 0.0
+    congestion_a: float = 0.0
+    diferencial_incentivos: float = 0.0
+
+
+def _normalizar_fecha_utc(valor: date | datetime) -> datetime:
+    if isinstance(valor, datetime):
+        return valor.astimezone(UTC) if valor.tzinfo is not None else valor.replace(tzinfo=UTC)
+    return datetime(valor.year, valor.month, valor.day, tzinfo=UTC)
+
+
 def _a_timestamp_dias(valor: date | datetime) -> float:
     """Convierte `date` o `datetime` a días desde la época Unix en UTC."""
-    if isinstance(valor, datetime):
-        dt = valor.astimezone(UTC) if valor.tzinfo is not None else valor.replace(tzinfo=UTC)
-    else:
-        dt = datetime(valor.year, valor.month, valor.day, tzinfo=UTC)
-    return dt.timestamp() / 86400.0
+    return _normalizar_fecha_utc(valor).timestamp() / 86400.0
+
+
+def _incentivo_equipo_tabla(
+    equipo: str,
+    *,
+    puntos_tabla: dict[str, int],
+    partidos_jugados: dict[str, int],
+    total_fechas: int = 30,
+) -> float:
+    """Evalúa el nivel de motivación competitiva en la recta final del campeonato.
+
+    Retorna:
+        - `-1.0`: matemáticamente descendido (ni ganando todo alcanza el puesto 14°).
+        - `+1.0`: peleando el título o la permanencia directa.
+        - `+0.5`: peleando cupos a Libertadores (3°) o Sudamericana (7°).
+        - `0.0`: mitad de tabla sin riesgo de descenso ni alcance a copas.
+    """
+    if len(puntos_tabla) < 15:
+        return 0.0
+    ranking = sorted(puntos_tabla.items(), key=lambda kv: (-kv[1], kv[0]))
+    pts_1 = ranking[0][1]
+    pts_3 = ranking[2][1]
+    pts_7 = ranking[6][1]
+    pts_14 = ranking[13][1]
+    pts_15 = ranking[14][1]
+
+    gp = partidos_jugados.get(equipo, 0)
+    rem_pts = max(0, (total_fechas - gp) * 3)
+    pts = puntos_tabla.get(equipo, 0)
+
+    if pts + rem_pts < pts_14:
+        return -1.0
+    pelea_titulo = (pts + rem_pts >= pts_1) and (pts_1 - pts <= rem_pts)
+    pelea_descenso = (pts - pts_15 <= rem_pts) and (pts + rem_pts >= pts_14)
+    if pelea_titulo or pelea_descenso:
+        return 1.0
+    pelea_copa = abs(pts - pts_7) <= rem_pts or abs(pts - pts_3) <= rem_pts
+    if pelea_copa:
+        return 0.5
+    return 0.0
+
+
+def calcular_contexto_partido_causal(
+    partidos_previos: Sequence[PartidoHistorico],
+    *,
+    home_team: str,
+    away_team: str,
+    fecha_partido: date | datetime,
+    season: int | None = None,
+    partidos_copas: Sequence[tuple[datetime, str]] = (),
+    dias_congestion: float = DIAS_CONGESTION_DEFAULT,
+    min_partidos_cierre: int = MIN_PARTIDOS_INCENTIVOS_CIERRE,
+) -> ContextoPartidoCausal:
+    """Calcula congestión de calendario e incentivos de tabla usando solo partidos previos.
+
+    Anti-*leakage*: ignora cualquier partido con fecha >= fecha calendario del partido
+    objetivo (o timestamp >= `fecha_partido` si incluye hora).
+    """
+    ref_utc = _normalizar_fecha_utc(fecha_partido)
+    temp_obj = int(season) if season is not None else ref_utc.year
+
+    ultimo_h: datetime | None = None
+    ultimo_a: datetime | None = None
+    puntos_temp: dict[str, int] = defaultdict(int)
+    jugados_temp: dict[str, int] = defaultdict(int)
+
+    for p in partidos_previos:
+        dt_p = _normalizar_fecha_utc(p.fecha)
+        if dt_p >= ref_utc:
+            continue
+        if (p.home_team == home_team or p.away_team == home_team) and (
+            ultimo_h is None or dt_p > ultimo_h
+        ):
+            ultimo_h = dt_p
+        if (p.home_team == away_team or p.away_team == away_team) and (
+            ultimo_a is None or dt_p > ultimo_a
+        ):
+            ultimo_a = dt_p
+
+        temp_p = int(p.season) if p.season is not None else dt_p.year
+        if temp_p == temp_obj:
+            jugados_temp[p.home_team] += 1
+            jugados_temp[p.away_team] += 1
+            if p.home_goals > p.away_goals:
+                puntos_temp[p.home_team] += 3
+            elif p.home_goals == p.away_goals:
+                puntos_temp[p.home_team] += 1
+                puntos_temp[p.away_team] += 1
+            else:
+                puntos_temp[p.away_team] += 3
+
+    for dt_copa, eq_copa in partidos_copas:
+        dt_c = _normalizar_fecha_utc(dt_copa)
+        if dt_c >= ref_utc:
+            continue
+        if eq_copa == home_team and (ultimo_h is None or dt_c > ultimo_h):
+            ultimo_h = dt_c
+        if eq_copa == away_team and (ultimo_a is None or dt_c > ultimo_a):
+            ultimo_a = dt_c
+
+    cong_h = (
+        1.0
+        if (
+            ultimo_h is not None
+            and (ref_utc - ultimo_h).total_seconds() / 86400.0 <= dias_congestion
+        )
+        else 0.0
+    )
+    cong_a = (
+        1.0
+        if (
+            ultimo_a is not None
+            and (ref_utc - ultimo_a).total_seconds() / 86400.0 <= dias_congestion
+        )
+        else 0.0
+    )
+
+    dif_inc = 0.0
+    if (
+        jugados_temp.get(home_team, 0) >= min_partidos_cierre
+        and jugados_temp.get(away_team, 0) >= min_partidos_cierre
+    ):
+        dif_inc = _incentivo_equipo_tabla(
+            home_team,
+            puntos_tabla=puntos_temp,
+            partidos_jugados=jugados_temp,
+        ) - _incentivo_equipo_tabla(
+            away_team,
+            puntos_tabla=puntos_temp,
+            partidos_jugados=jugados_temp,
+        )
+
+    return ContextoPartidoCausal(
+        congestion_h=cong_h,
+        congestion_a=cong_a,
+        diferencial_incentivos=dif_inc,
+    )
+
+
+def enriquecer_partidos_con_contexto_causal(
+    partidos: Sequence[PartidoHistorico],
+    *,
+    partidos_copas: Sequence[tuple[datetime, str]] = (),
+    dias_congestion: float = DIAS_CONGESTION_DEFAULT,
+    min_partidos_cierre: int = MIN_PARTIDOS_INCENTIVOS_CIERRE,
+) -> list[PartidoHistorico]:
+    """Agrega `congestion_h`, `congestion_a` y `diferencial_incentivos` de forma causal por día."""
+    if not partidos:
+        return []
+
+    indexados = list(enumerate(partidos))
+    por_dia: dict[date, list[tuple[int, PartidoHistorico]]] = defaultdict(list)
+    for idx, p in indexados:
+        por_dia[_normalizar_fecha_utc(p.fecha).date()].append((idx, p))
+
+    copas_ordenadas = sorted(
+        ((_normalizar_fecha_utc(dt), eq) for dt, eq in partidos_copas),
+        key=lambda x: x[0],
+    )
+    ptr_copa = 0
+
+    ultimo_partido: dict[str, datetime] = {}
+    puntos_por_temp: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    jugados_por_temp: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    salida: list[PartidoHistorico | None] = [None] * len(partidos)
+
+    for dia in sorted(por_dia.keys()):
+        corte_dia = datetime(dia.year, dia.month, dia.day, tzinfo=UTC)
+        while ptr_copa < len(copas_ordenadas) and copas_ordenadas[ptr_copa][0] < corte_dia:
+            dt_c, eq_c = copas_ordenadas[ptr_copa]
+            if eq_c not in ultimo_partido or dt_c > ultimo_partido[eq_c]:
+                ultimo_partido[eq_c] = dt_c
+            ptr_copa += 1
+
+        lote = por_dia[dia]
+        # 1. Calcular contexto de todo el día antes de actualizar tabla/fechas (anti-leakage)
+        for orig_idx, p in lote:
+            dt_p = _normalizar_fecha_utc(p.fecha)
+            temp_p = int(p.season) if p.season is not None else dt_p.year
+            uh = ultimo_partido.get(p.home_team)
+            ua = ultimo_partido.get(p.away_team)
+            cong_h = (
+                1.0
+                if (uh is not None and (dt_p - uh).total_seconds() / 86400.0 <= dias_congestion)
+                else 0.0
+            )
+            cong_a = (
+                1.0
+                if (ua is not None and (dt_p - ua).total_seconds() / 86400.0 <= dias_congestion)
+                else 0.0
+            )
+
+            pts_t = puntos_por_temp[temp_p]
+            gp_t = jugados_por_temp[temp_p]
+            dif_inc = 0.0
+            if (
+                gp_t.get(p.home_team, 0) >= min_partidos_cierre
+                and gp_t.get(p.away_team, 0) >= min_partidos_cierre
+            ):
+                dif_inc = _incentivo_equipo_tabla(
+                    p.home_team,
+                    puntos_tabla=pts_t,
+                    partidos_jugados=gp_t,
+                ) - _incentivo_equipo_tabla(
+                    p.away_team,
+                    puntos_tabla=pts_t,
+                    partidos_jugados=gp_t,
+                )
+
+            salida[orig_idx] = replace(
+                p,
+                congestion_h=cong_h,
+                congestion_a=cong_a,
+                diferencial_incentivos=dif_inc,
+            )
+
+        # 2. Actualizar estado solo después de procesar todos los partidos del día
+        for _, p in lote:
+            dt_p = _normalizar_fecha_utc(p.fecha)
+            temp_p = int(p.season) if p.season is not None else dt_p.year
+            if p.home_team not in ultimo_partido or dt_p > ultimo_partido[p.home_team]:
+                ultimo_partido[p.home_team] = dt_p
+            if p.away_team not in ultimo_partido or dt_p > ultimo_partido[p.away_team]:
+                ultimo_partido[p.away_team] = dt_p
+            jugados_por_temp[temp_p][p.home_team] += 1
+            jugados_por_temp[temp_p][p.away_team] += 1
+            if p.home_goals > p.away_goals:
+                puntos_por_temp[temp_p][p.home_team] += 3
+            elif p.home_goals == p.away_goals:
+                puntos_por_temp[temp_p][p.home_team] += 1
+                puntos_por_temp[temp_p][p.away_team] += 1
+            else:
+                puntos_por_temp[temp_p][p.away_team] += 3
+
+    return [p for p in salida if p is not None]
 
 
 _acotar_rho_factible = acotar_rho_factible
@@ -122,6 +385,21 @@ def _resolver_factores_partido(partido: PartidoHistorico) -> tuple[bool, bool]:
     return (bool(alt) if alt is not None else False, bool(sint) if sint is not None else False)
 
 
+def _resolver_es_altura_visita(away_team: str) -> bool:
+    club = buscar_equipo(away_team)
+    return bool(club.es_altura) if club is not None else False
+
+
+def _resolver_estadio_alternativo(
+    home_team: str,
+    estadio: str | None,
+    override: bool | None = None,
+) -> bool:
+    if override is not None:
+        return bool(override)
+    return es_estadio_alternativo(home_team, estadio)
+
+
 class DixonColesModel:
     """Estimador Dixon-Coles con decaimiento temporal y factores estructurales opcionales."""
 
@@ -132,8 +410,14 @@ class DixonColesModel:
         l2_reg: float = L2_REG_DEFAULT,
         l2_reg_locales: float | None = None,
         usar_factores_locales: bool = False,
+        usar_altitud_bilateral: bool = False,
+        usar_estadio_alternativo: bool = False,
+        usar_descanso: bool = False,
+        usar_incentivos_cierre: bool = False,
         peso_xg: float = 0.0,
         prior_ascendido: float = 0.0,
+        prior_grande: float = 0.0,
+        l2_adaptativo: bool = False,
         descuento_inter_temporada: float = 1.0,
         rho_bounds: tuple[float, float] = RHO_BOUNDS_DEFAULT,
     ) -> None:
@@ -151,6 +435,10 @@ class DixonColesModel:
             raise ValueError(
                 f"prior_ascendido debe ser finito y estar en [-2, 2]; recibido {prior_ascendido}."
             )
+        if not math.isfinite(prior_grande) or not (-2.0 <= prior_grande <= 2.0):
+            raise ValueError(
+                f"prior_grande debe ser finito y estar en [-2, 2]; recibido {prior_grande}."
+            )
         if not math.isfinite(descuento_inter_temporada) or not (
             0.0 < descuento_inter_temporada <= 1.0
         ):
@@ -165,8 +453,14 @@ class DixonColesModel:
         self.l2_reg = float(l2_reg)
         self.l2_reg_locales = float(l2_reg if l2_reg_locales is None else l2_reg_locales)
         self.usar_factores_locales = bool(usar_factores_locales)
+        self.usar_altitud_bilateral = bool(usar_altitud_bilateral)
+        self.usar_estadio_alternativo = bool(usar_estadio_alternativo)
+        self.usar_descanso = bool(usar_descanso)
+        self.usar_incentivos_cierre = bool(usar_incentivos_cierre)
         self.peso_xg = float(peso_xg)
         self.prior_ascendido = float(prior_ascendido)
+        self.prior_grande = float(prior_grande)
+        self.l2_adaptativo = bool(l2_adaptativo)
         self.descuento_inter_temporada = float(descuento_inter_temporada)
         self.rho_bounds = (float(rho_bounds[0]), float(rho_bounds[1]))
 
@@ -178,12 +472,63 @@ class DixonColesModel:
         self.rho: float = 0.0
         self.theta_altitud: float = 0.0
         self.theta_sintetico: float = 0.0
+        self.coeficientes_contexto: dict[str, float] = {}
         self.ataque: dict[str, float] = {}
         self.defensa: dict[str, float] = {}
         self.n_partidos_entrenamiento: int = 0
         self.n_partidos_con_xg: int = 0
         self.log_verosimilitud_: float = float("nan")
         self.converged_: bool = False
+
+    def _nombres_covariables(self) -> tuple[str, ...]:
+        nombres: list[str] = []
+        if self.usar_factores_locales:
+            if self.usar_altitud_bilateral:
+                nombres.extend(
+                    ("alt_choque_u", "alt_choque_v", "alt_bajada_u", "alt_bajada_v", "sintetico")
+                )
+            else:
+                nombres.extend(("altitud", "sintetico"))
+        if self.usar_estadio_alternativo:
+            nombres.append("estadio_alternativo")
+        if self.usar_descanso:
+            nombres.append("descanso_congestion")
+        if self.usar_incentivos_cierre:
+            nombres.append("incentivos_cierre")
+        return tuple(nombres)
+
+    def _fila_covariables(
+        self,
+        *,
+        alt_h: bool,
+        alt_a_club: bool,
+        sint_h: bool,
+        est_alt: bool,
+        congestion_h: float,
+        congestion_a: float,
+        diferencial_incentivos: float,
+    ) -> tuple[list[float], list[float]]:
+        xu: list[float] = []
+        xv: list[float] = []
+        if self.usar_factores_locales:
+            if self.usar_altitud_bilateral:
+                choque = 1.0 if (alt_h and not alt_a_club) else 0.0
+                bajada = 1.0 if (alt_a_club and not alt_h) else 0.0
+                xu.extend([choque, 0.0, bajada, 0.0, 1.0 if sint_h else 0.0])
+                xv.extend([0.0, -choque, 0.0, -bajada, 0.0])
+            else:
+                xu.extend([1.0 if alt_h else 0.0, 1.0 if sint_h else 0.0])
+                xv.extend([0.0, 0.0])
+        if self.usar_estadio_alternativo:
+            xu.append(1.0 if est_alt else 0.0)
+            xv.append(0.0)
+        if self.usar_descanso:
+            xu.append(-float(congestion_h))
+            xv.append(-float(congestion_a))
+        if self.usar_incentivos_cierre:
+            xu.append(0.5 * float(diferencial_incentivos))
+            xv.append(-0.5 * float(diferencial_incentivos))
+        return xu, xv
 
     def _verificar_ajustado(self) -> None:
         if not self._fitted:
@@ -197,23 +542,17 @@ class DixonColesModel:
         float,
         float,
         float,
-        float,
-        float,
+        NDArray[np.float64],
         NDArray[np.float64],
         NDArray[np.float64],
     ]:
         n_libre = n_equipos - 1
+        n_cov = len(self._nombres_covariables())
         mu_0 = float(params[0])
         gamma = float(params[1])
         rho = float(params[2])
-        offset = 3
-        if self.usar_factores_locales:
-            theta_alt = float(params[3])
-            theta_sint = float(params[4])
-            offset = 5
-        else:
-            theta_alt = 0.0
-            theta_sint = 0.0
+        offset = 3 + n_cov
+        thetas = params[3:offset]
 
         alpha_libre = params[offset : offset + n_libre]
         beta_libre = params[offset + n_libre : offset + 2 * n_libre]
@@ -226,7 +565,7 @@ class DixonColesModel:
         beta[:-1] = beta_libre
         beta[-1] = -float(np.sum(beta_libre))
 
-        return mu_0, gamma, rho, theta_alt, theta_sint, alpha, beta
+        return mu_0, gamma, rho, thetas, alpha, beta
 
     def _objetivo_y_gradiente(
         self,
@@ -238,23 +577,34 @@ class DixonColesModel:
         x_goals: NDArray[np.float64] | NDArray[np.int64],
         y_goals: NDArray[np.float64] | NDArray[np.int64],
         weights: NDArray[np.float64],
-        alt_mask: NDArray[np.float64],
-        sint_mask: NDArray[np.float64],
         m_00: NDArray[np.bool_],
         m_10: NDArray[np.bool_],
         m_01: NDArray[np.bool_],
         m_11: NDArray[np.bool_],
+        alt_mask: NDArray[np.float64] | None = None,
+        sint_mask: NDArray[np.float64] | None = None,
+        cov_u: NDArray[np.float64] | None = None,
+        cov_v: NDArray[np.float64] | None = None,
         att_prior: NDArray[np.float64] | None = None,
         def_prior: NDArray[np.float64] | None = None,
+        l2_vec: NDArray[np.float64] | None = None,
     ) -> tuple[float, NDArray[np.float64]]:
-        mu_0, gamma, rho, theta_alt, theta_sint, alpha, beta = self._desempaquetar_parametros(
-            params, n_equipos
-        )
+        mu_0, gamma, rho, thetas, alpha, beta = self._desempaquetar_parametros(params, n_equipos)
+        n_cov = len(thetas)
+
+        if cov_u is None or cov_v is None:
+            if n_cov == 2 and alt_mask is not None and sint_mask is not None:
+                cov_u = np.column_stack((alt_mask, sint_mask))
+                cov_v = np.zeros_like(cov_u)
+            else:
+                cov_u = np.zeros((len(h_idx), n_cov), dtype=np.float64)
+                cov_v = np.zeros((len(h_idx), n_cov), dtype=np.float64)
 
         u = mu_0 + gamma + alpha[h_idx] - beta[a_idx]
-        if self.usar_factores_locales:
-            u = u + theta_alt * alt_mask + theta_sint * sint_mask
         v = mu_0 + alpha[a_idx] - beta[h_idx]
+        if n_cov > 0:
+            u = u + cov_u @ thetas
+            v = v + cov_v @ thetas
 
         # Evitar overflow numérico durante pasos de prueba de L-BFGS-B
         if np.any(u > 10.0) or np.any(v > 10.0) or np.any(u < -10.0) or np.any(v < -10.0):
@@ -306,16 +656,13 @@ class DixonColesModel:
 
         delta_alpha = alpha if att_prior is None else (alpha - att_prior)
         delta_beta = beta if def_prior is None else (beta - def_prior)
+        l2_eff = np.full(n_equipos, self.l2_reg, dtype=np.float64) if l2_vec is None else l2_vec
 
-        penalizacion = (
-            0.5
-            * self.l2_reg
-            * (float(np.dot(delta_alpha, delta_alpha)) + float(np.dot(delta_beta, delta_beta)))
+        penalizacion = 0.5 * float(
+            np.sum(l2_eff * (delta_alpha * delta_alpha + delta_beta * delta_beta))
         )
-        if self.usar_factores_locales:
-            penalizacion += (
-                0.5 * self.l2_reg_locales * (theta_alt * theta_alt + theta_sint * theta_sint)
-            )
+        if n_cov > 0:
+            penalizacion += 0.5 * self.l2_reg_locales * float(np.dot(thetas, thetas))
 
         loss = nll + penalizacion
 
@@ -328,21 +675,19 @@ class DixonColesModel:
         grad[1] = float(np.sum(g_u))  # dL/d(gamma)
         grad[2] = -float(np.sum(weights * dlogtau_drho))  # dL/d(rho)
 
-        offset = 3
-        if self.usar_factores_locales:
-            grad[3] = float(np.sum(g_u * alt_mask)) + self.l2_reg_locales * theta_alt
-            grad[4] = float(np.sum(g_u * sint_mask)) + self.l2_reg_locales * theta_sint
-            offset = 5
+        offset = 3 + n_cov
+        if n_cov > 0:
+            grad[3:offset] = cov_u.T @ g_u + cov_v.T @ g_v + self.l2_reg_locales * thetas
 
         g_alpha_full = (
             np.bincount(h_idx, weights=g_u, minlength=n_equipos)
             + np.bincount(a_idx, weights=g_v, minlength=n_equipos)
-            + self.l2_reg * delta_alpha
+            + l2_eff * delta_alpha
         )
         g_beta_full = (
             -np.bincount(a_idx, weights=g_u, minlength=n_equipos)
             - np.bincount(h_idx, weights=g_v, minlength=n_equipos)
-            + self.l2_reg * delta_beta
+            + l2_eff * delta_beta
         )
 
         n_libre = n_equipos - 1
@@ -406,23 +751,41 @@ class DixonColesModel:
             salto_temporadas = np.maximum(0, temp_ref - temporadas_partidos)
             weights = weights * (self.descuento_inter_temporada**salto_temporadas)
 
-        # Prior estructural para equipos recién ascendidos (sin participación en temporada previa)
+        # Priors estructurales jerárquicos: recién ascendidos (<0) y clubes grandes (>0)
         att_prior = np.zeros(n_equipos, dtype=np.float64)
         def_prior = np.zeros(n_equipos, dtype=np.float64)
+        equipos_temp_previa: set[str] = set()
         if self.prior_ascendido != 0.0:
-            equipos_temp_previa: set[str] = set()
             for p, temp_p in zip(matches, temporadas_partidos, strict=True):
                 if int(temp_p) == temp_ref - 1:
                     equipos_temp_previa.add(p.home_team)
                     equipos_temp_previa.add(p.away_team)
-            if equipos_temp_previa:
-                for i, eq in enumerate(equipos_ordenados):
-                    if eq not in equipos_temp_previa:
-                        att_prior[i] = self.prior_ascendido
-                        def_prior[i] = self.prior_ascendido
+        for i, eq in enumerate(equipos_ordenados):
+            club_info = buscar_equipo(eq)
+            if (
+                self.prior_ascendido != 0.0
+                and equipos_temp_previa
+                and eq not in equipos_temp_previa
+            ):
+                att_prior[i] = self.prior_ascendido
+                def_prior[i] = self.prior_ascendido
+            elif self.prior_grande != 0.0 and club_info is not None and club_info.es_grande:
+                att_prior[i] = self.prior_grande
+                def_prior[i] = self.prior_grande
 
         h_idx = np.array([idx_equipo[p.home_team] for p in matches], dtype=np.int64)
         a_idx = np.array([idx_equipo[p.away_team] for p in matches], dtype=np.int64)
+        if self.l2_adaptativo:
+            peso_eq = np.bincount(h_idx, weights=weights, minlength=n_equipos) + np.bincount(
+                a_idx, weights=weights, minlength=n_equipos
+            )
+            l2_vec = self.l2_reg * (
+                1.0
+                + L2_ADAPTATIVO_ESCALA_DEFAULT * np.exp(-peso_eq / L2_ADAPTATIVO_REF_PESO_DEFAULT)
+            )
+        else:
+            l2_vec = np.full(n_equipos, self.l2_reg, dtype=np.float64)
+
         x_int = np.array([p.home_goals for p in matches], dtype=np.int64)
         y_int = np.array([p.away_goals for p in matches], dtype=np.int64)
 
@@ -444,9 +807,35 @@ class DixonColesModel:
         x_goals = np.array(x_eff_list, dtype=np.float64)
         y_goals = np.array(y_eff_list, dtype=np.float64)
 
-        factores = [_resolver_factores_partido(p) for p in matches]
-        alt_mask = np.array([1.0 if f[0] else 0.0 for f in factores], dtype=np.float64)
-        sint_mask = np.array([1.0 if f[1] else 0.0 for f in factores], dtype=np.float64)
+        nombres_cov = self._nombres_covariables()
+        n_extra = len(nombres_cov)
+        if n_extra > 0:
+            filas_u: list[list[float]] = []
+            filas_v: list[list[float]] = []
+            for p in matches:
+                alt_h, sint_h = _resolver_factores_partido(p)
+                alt_a_club = _resolver_es_altura_visita(p.away_team)
+                est_alt = _resolver_estadio_alternativo(
+                    p.home_team,
+                    p.estadio,
+                    override=p.estadio_alternativo,
+                )
+                xu, xv = self._fila_covariables(
+                    alt_h=alt_h,
+                    alt_a_club=alt_a_club,
+                    sint_h=sint_h,
+                    est_alt=est_alt,
+                    congestion_h=p.congestion_h,
+                    congestion_a=p.congestion_a,
+                    diferencial_incentivos=p.diferencial_incentivos,
+                )
+                filas_u.append(xu)
+                filas_v.append(xv)
+            cov_u = np.asarray(filas_u, dtype=np.float64)
+            cov_v = np.asarray(filas_v, dtype=np.float64)
+        else:
+            cov_u = np.zeros((len(matches), 0), dtype=np.float64)
+            cov_v = np.zeros((len(matches), 0), dtype=np.float64)
 
         # La corrección de correlación de empates/marcadores bajos actúa sobre goles reales
         m_00 = (x_int == 0) & (y_int == 0)
@@ -455,7 +844,6 @@ class DixonColesModel:
         m_11 = (x_int == 1) & (y_int == 1)
 
         n_libre = n_equipos - 1
-        n_extra = 2 if self.usar_factores_locales else 0
         n_params = 3 + n_extra + 2 * n_libre
 
         # Inicialización informada desde medias empíricas ponderadas
@@ -473,8 +861,8 @@ class DixonColesModel:
             (-3.0, 3.0),
             self.rho_bounds,
         ]
-        if self.usar_factores_locales:
-            bounds.extend([(-2.0, 2.0), (-2.0, 2.0)])
+        if n_extra > 0:
+            bounds.extend([(-2.0, 2.0)] * n_extra)
         bounds.extend([(-4.0, 4.0)] * (2 * n_libre))
 
         res = minimize(
@@ -486,14 +874,15 @@ class DixonColesModel:
                 x_goals=x_goals,
                 y_goals=y_goals,
                 weights=weights,
-                alt_mask=alt_mask,
-                sint_mask=sint_mask,
                 m_00=m_00,
                 m_10=m_10,
                 m_01=m_01,
                 m_11=m_11,
+                cov_u=cov_u,
+                cov_v=cov_v,
                 att_prior=att_prior,
                 def_prior=def_prior,
+                l2_vec=l2_vec,
             ),
             x0,
             method="L-BFGS-B",
@@ -502,17 +891,17 @@ class DixonColesModel:
             options={"maxiter": 500, "ftol": 1e-10},
         )
 
-        mu_0, gamma, rho, theta_alt, theta_sint, alpha, beta = self._desempaquetar_parametros(
-            res.x, n_equipos
-        )
+        mu_0, gamma, rho, thetas, alpha, beta = self._desempaquetar_parametros(res.x, n_equipos)
+        coef_map = {nombre: float(thetas[i]) for i, nombre in enumerate(nombres_cov)}
 
         self._equipos = tuple(equipos_ordenados)
         self._idx_equipo = idx_equipo
         self.mu_0 = mu_0
         self.home_adv = gamma
         self.rho = rho
-        self.theta_altitud = theta_alt
-        self.theta_sintetico = theta_sint
+        self.coeficientes_contexto = coef_map
+        self.theta_altitud = coef_map.get("altitud", coef_map.get("alt_choque_u", 0.0))
+        self.theta_sintetico = coef_map.get("sintetico", 0.0)
         self.ataque = {eq: float(alpha[i]) for i, eq in enumerate(equipos_ordenados)}
         self.defensa = {eq: float(beta[i]) for i, eq in enumerate(equipos_ordenados)}
         self.n_partidos_entrenamiento = len(matches)
@@ -529,13 +918,9 @@ class DixonColesModel:
         )
         delta_alpha = alpha - att_prior
         delta_beta = beta - def_prior
-        penalizacion_final = 0.5 * self.l2_reg * (
-            float(np.dot(delta_alpha, delta_alpha)) + float(np.dot(delta_beta, delta_beta))
-        ) + (
-            0.5 * self.l2_reg_locales * (theta_alt * theta_alt + theta_sint * theta_sint)
-            if self.usar_factores_locales
-            else 0.0
-        )
+        penalizacion_final = 0.5 * float(
+            np.sum(l2_vec * (delta_alpha * delta_alpha + delta_beta * delta_beta))
+        ) + (0.5 * self.l2_reg_locales * float(np.dot(thetas, thetas)) if n_extra > 0 else 0.0)
         self.log_verosimilitud_ = -(float(res.fun) - penalizacion_final) - float(
             np.sum(weights * const_fact)
         )
@@ -551,6 +936,9 @@ class DixonColesModel:
         if equipo in self.ataque:
             return self.ataque[equipo], self.defensa[equipo]
         if fallback_promedio:
+            club = buscar_equipo(equipo)
+            if self.prior_grande != 0.0 and club is not None and club.es_grande:
+                return self.prior_grande, self.prior_grande
             return self.prior_ascendido, self.prior_ascendido
         raise KeyError(
             f"Equipo {equipo!r} no visto durante el entrenamiento. "
@@ -565,7 +953,11 @@ class DixonColesModel:
         altitud_alta: bool | None = None,
         superficie_sintetica: bool | None = None,
         estadio: str | None = None,
+        estadio_alternativo: bool | None = None,
         fecha: date | datetime | None = None,
+        congestion_h: float = 0.0,
+        congestion_a: float = 0.0,
+        diferencial_incentivos: float = 0.0,
         fallback_promedio: bool = False,
     ) -> DixonColesPrediction:
         """Predice tasas base `(lambda_h_base, lambda_a_base, rho)` para un enfrentamiento."""
@@ -577,7 +969,10 @@ class DixonColesModel:
         att_a, def_a = self._obtener_ratings(away_team, fallback_promedio=fallback_promedio)
 
         log_lam_h = self.mu_0 + self.home_adv + att_h - def_a
-        if self.usar_factores_locales:
+        log_lam_a = self.mu_0 + att_a - def_h
+
+        nombres_cov = self._nombres_covariables()
+        if nombres_cov:
             alt = altitud_alta
             sint = superficie_sintetica
             if alt is None or sint is None:
@@ -591,12 +986,27 @@ class DixonColesModel:
                         alt = factores.es_altura
                     if sint is None:
                         sint = factores.es_sintetico
-            if alt:
-                log_lam_h += self.theta_altitud
-            if sint:
-                log_lam_h += self.theta_sintetico
-
-        log_lam_a = self.mu_0 + att_a - def_h
+            alt_h = bool(alt) if alt is not None else False
+            sint_h = bool(sint) if sint is not None else False
+            alt_a_club = _resolver_es_altura_visita(away_team)
+            est_alt = _resolver_estadio_alternativo(
+                home_team,
+                estadio,
+                override=estadio_alternativo,
+            )
+            xu, xv = self._fila_covariables(
+                alt_h=alt_h,
+                alt_a_club=alt_a_club,
+                sint_h=sint_h,
+                est_alt=est_alt,
+                congestion_h=congestion_h,
+                congestion_a=congestion_a,
+                diferencial_incentivos=diferencial_incentivos,
+            )
+            for nombre, val_u, val_v in zip(nombres_cov, xu, xv, strict=True):
+                theta = self.coeficientes_contexto.get(nombre, 0.0)
+                log_lam_h += theta * val_u
+                log_lam_a += theta * val_v
 
         lambda_h = math.exp(log_lam_h)
         lambda_a = math.exp(log_lam_a)
@@ -617,7 +1027,11 @@ class DixonColesModel:
         altitud_alta: bool | None = None,
         superficie_sintetica: bool | None = None,
         estadio: str | None = None,
+        estadio_alternativo: bool | None = None,
         fecha: date | datetime | None = None,
+        congestion_h: float = 0.0,
+        congestion_a: float = 0.0,
+        diferencial_incentivos: float = 0.0,
         fallback_promedio: bool = False,
     ) -> ResultadoPoisson:
         """Predice la matriz de marcadores y probabilidades 1X2 aplicando la corrección `rho`."""
@@ -627,7 +1041,11 @@ class DixonColesModel:
             altitud_alta=altitud_alta,
             superficie_sintetica=superficie_sintetica,
             estadio=estadio,
+            estadio_alternativo=estadio_alternativo,
             fecha=fecha,
+            congestion_h=congestion_h,
+            congestion_a=congestion_a,
+            diferencial_incentivos=diferencial_incentivos,
             fallback_promedio=fallback_promedio,
         )
         return calcular_matriz_poisson(

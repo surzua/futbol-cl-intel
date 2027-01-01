@@ -73,12 +73,12 @@ Validación cronológica estrictamente fuera de muestra (`make benchmark` y `mak
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `dixon_coles_base` *(goles)* | 960 | 1.0369 | 0.6228 | 0.2250 | 47.7% | -0.0617 | +0.0260 |
 | `dixon_coles_factores_cl` *(goles + estadio)* | 960 | 1.0364 | 0.6224 | 0.2248 | 47.4% | -0.0622 | +0.0257 |
-| `dixon_coles_xg_075` *(xG + estadio + prior ascendido + decay)* | 960 | **1.0262** | **0.6152** | **0.2212** | **49.9%** | **-0.0724** | **+0.0147** |
+| `dixon_coles_xg_075` *(xG + altitud bilateral + priors jerárquicos + L2 adaptativo + descanso/cierre)* | 960 | **1.0240** | **0.6137** | **0.2205** | **49.9%** | **-0.0746** | **+0.0145** |
 | `uniforme_1x2` | 960 | 1.0986 | 0.6667 | 0.2408 | 46.3% | +0.0000 | N/A |
-| `mercado_devig_potencia` | 942 | **1.0127** | **0.6060** | **0.2158** | **51.0%** | -0.0859 | +0.0000 |
-| `mercado_devig_proporcional` | 942 | 1.0146 | 0.6075 | 0.2163 | 51.0% | -0.0840 | +0.0019 |
+| `mercado_devig_potencia` *(familias deduplicadas)* | 942 | **1.0108** | **0.6047** | **0.2156** | **51.3%** | -0.0878 | +0.0000 |
+| `mercado_devig_proporcional` *(familias deduplicadas)* | 942 | 1.0124 | 0.6059 | 0.2160 | 51.3% | -0.0862 | +0.0016 |
 
-> *Lectura empírica:* combinar mezcla xG-proxy por tiros (`peso_xg=0.75`), factores locales por estadio real, regularización re-calibrada para régimen xG (`l2_reg=2.5`, `l2_reg_locales=8.0`), prior estructural para recién ascendidos (`-0.15`) y descuento inter-temporada (`0.75`, `xi=0.0025`) redujo el Log-Loss de `1.0489` → `1.0364` → **`1.0262`** (recortando ~59% de la brecha inicial contra el mercado de cierre, mejorando en las 4 temporadas 2023–2026). El método de potencia fija el techo exigente (`+0.0147`) para evaluar el aporte real de $\delta_{\text{XI}}$ y noticias en Fase 6.
+> *Lectura empírica:* combinar mezcla xG-proxy por tiros (`peso_xg=0.75`), altitud bilateral (choque de altura y bajada al llano en $\lambda_H$ y $\lambda_A$), localía prestada, priors jerárquicos (`prior_grande=+0.18`, `prior_ascendido=-0.15`), L2 adaptativo por muestra efectiva (`l2_reg=2.5`), congestión de descanso ($\le 4.5$ días) e incentivos en cierre de torneo (fechas 27–30) redujo el Log-Loss OOS de `1.0489` → `1.0364` → `1.0262` → **`1.0240`**. Además, deduplicar clones regionales de casas de apuestas (`Caesars`, `DraftKings`) afinó el benchmark de mercado de `1.0127` → **`1.0108`**.
 
 ---
 

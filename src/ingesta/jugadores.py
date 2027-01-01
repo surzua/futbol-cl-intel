@@ -73,6 +73,12 @@ _MAPA_POSICIONES: dict[str, PosicionJugador] = {
     "defender": PosicionJugador.DEFENSA,
     "defensa": PosicionJugador.DEFENSA,
     "cb": PosicionJugador.DEFENSA,
+    "lcb": PosicionJugador.DEFENSA,
+    "rcb": PosicionJugador.DEFENSA,
+    "cd": PosicionJugador.DEFENSA,
+    "cd l": PosicionJugador.DEFENSA,
+    "cd r": PosicionJugador.DEFENSA,
+    "sw": PosicionJugador.DEFENSA,
     "lb": PosicionJugador.DEFENSA,
     "rb": PosicionJugador.DEFENSA,
     "lwb": PosicionJugador.DEFENSA,
@@ -84,8 +90,16 @@ _MAPA_POSICIONES: dict[str, PosicionJugador] = {
     "mediocampista": PosicionJugador.MEDIOCAMPO,
     "volante": PosicionJugador.MEDIOCAMPO,
     "cm": PosicionJugador.MEDIOCAMPO,
+    "cm l": PosicionJugador.MEDIOCAMPO,
+    "cm r": PosicionJugador.MEDIOCAMPO,
     "cdm": PosicionJugador.MEDIOCAMPO,
+    "dm": PosicionJugador.MEDIOCAMPO,
+    "dm l": PosicionJugador.MEDIOCAMPO,
+    "dm r": PosicionJugador.MEDIOCAMPO,
     "cam": PosicionJugador.MEDIOCAMPO,
+    "am": PosicionJugador.MEDIOCAMPO,
+    "am l": PosicionJugador.MEDIOCAMPO,
+    "am r": PosicionJugador.MEDIOCAMPO,
     "lm": PosicionJugador.MEDIOCAMPO,
     "rm": PosicionJugador.MEDIOCAMPO,
     "f": PosicionJugador.DELANTERO,
@@ -96,6 +110,12 @@ _MAPA_POSICIONES: dict[str, PosicionJugador] = {
     "delantero": PosicionJugador.DELANTERO,
     "st": PosicionJugador.DELANTERO,
     "cf": PosicionJugador.DELANTERO,
+    "cf l": PosicionJugador.DELANTERO,
+    "cf r": PosicionJugador.DELANTERO,
+    "lcf": PosicionJugador.DELANTERO,
+    "rcf": PosicionJugador.DELANTERO,
+    "lf": PosicionJugador.DELANTERO,
+    "rf": PosicionJugador.DELANTERO,
     "lw": PosicionJugador.DELANTERO,
     "rw": PosicionJugador.DELANTERO,
 }
@@ -177,6 +197,9 @@ class EstadisticaJugador(BaseModel):
     vallas_invictas: float = Field(default=0.0, ge=0.0)
     tarjetas_amarillas: int = Field(default=0, ge=0)
     tarjetas_rojas: int = Field(default=0, ge=0)
+    minutos_en_club: float | None = Field(default=None, ge=0.0)
+    titularidades_en_club: int | None = Field(default=None, ge=0)
+    peso_titularidad_reciente: float | None = Field(default=None, ge=0.0)
     minutos_estimados: bool = False
     enriquecido_core: bool = False
     fuente: str = Field(default="espn", min_length=1)
@@ -465,10 +488,36 @@ def _combinar_metricas_jugador(
     previo: EstadisticaJugador,
     *,
     factor_previo: float,
+    mismo_club: bool = True,
 ) -> EstadisticaJugador:
-    """Combina estadísticas actuales con las previas ponderadas por `factor_previo`."""
+    """Combina estadísticas actuales con las previas ponderadas por `factor_previo`.
+
+    Si `mismo_club=False` (traspaso o retorno de préstamo desde otro club), hereda la
+    producción para estimar calidad por 90 min, pero NO acredita titularidades ni minutos
+    del club anterior como titularidad en el club vigente (`minutos_en_club` /
+    `titularidades_en_club`).
+    """
     if factor_previo <= 0.0 or previo.minutos <= 0.0:
         return actual
+
+    base_min_club = actual.minutos if actual.minutos_en_club is None else actual.minutos_en_club
+    base_tit_club = (
+        actual.titularidades
+        if actual.titularidades_en_club is None
+        else actual.titularidades_en_club
+    )
+    if mismo_club:
+        prev_min_club = previo.minutos if previo.minutos_en_club is None else previo.minutos_en_club
+        prev_tit_club = (
+            previo.titularidades
+            if previo.titularidades_en_club is None
+            else previo.titularidades_en_club
+        )
+        nuevo_min_club = base_min_club + prev_min_club * factor_previo
+        nuevo_tit_club = base_tit_club + int(round(prev_tit_club * factor_previo))
+    else:
+        nuevo_min_club = base_min_club
+        nuevo_tit_club = base_tit_club
 
     return actual.model_copy(
         update={
@@ -479,6 +528,8 @@ def _combinar_metricas_jugador(
             "ingresos_suplente": actual.ingresos_suplente
             + int(round(previo.ingresos_suplente * factor_previo)),
             "minutos": actual.minutos + previo.minutos * factor_previo,
+            "minutos_en_club": nuevo_min_club,
+            "titularidades_en_club": nuevo_tit_club,
             "goles": actual.goles + previo.goles * factor_previo,
             "asistencias": actual.asistencias + previo.asistencias * factor_previo,
             "tiros": actual.tiros + previo.tiros * factor_previo,
@@ -545,7 +596,12 @@ def _fusionar_duplicados_misma_temporada(
                     combinado = otro
             else:
                 # Traspaso dentro de la misma temporada: conservar club vigente y sumar stats
-                combinado = _combinar_metricas_jugador(combinado, otro, factor_previo=1.0)
+                combinado = _combinar_metricas_jugador(
+                    combinado,
+                    otro,
+                    factor_previo=1.0,
+                    mismo_club=False,
+                )
         resultado.append(combinado)
 
     return resultado
@@ -620,7 +676,12 @@ def consolidar_planteles_temporada(
             decaimiento = max(0.0, 1.0 - jugador.minutos / minutos_transicion)
             factor_previo = peso_temporada_previa * decaimiento
             consolidados.append(
-                _combinar_metricas_jugador(jugador, prev_match, factor_previo=factor_previo)
+                _combinar_metricas_jugador(
+                    jugador,
+                    prev_match,
+                    factor_previo=factor_previo,
+                    mismo_club=(prev_match.equipo == jugador.equipo),
+                )
             )
         else:
             consolidados.append(jugador)

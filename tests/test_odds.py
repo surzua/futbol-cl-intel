@@ -21,9 +21,11 @@ from ingesta.odds import (
     anexar_cuota_jsonl,
     backfill_cuotas_espn,
     cargar_cuotas_jsonl,
+    deduplicar_bookmakers_por_familia,
     emparejar_cuotas_con_fixtures,
     enriquecer_partidos_con_cuotas,
     extraer_event_id_desde_match_id,
+    familia_bookmaker,
     parsear_cuotas_espn,
     parsear_eventos_the_odds_api,
     seleccionar_cuota_cierre,
@@ -77,6 +79,60 @@ class TestConversionYConsenso:
             3.55,
             4.1,
         )
+        assert agregar_cuotas_consenso(bms, estrategia=EstrategiaConsenso.MENOR_VIG) == (
+            1.98,
+            3.55,
+            4.1,
+        )
+
+    def test_deduplicacion_familias_evita_triple_voto_de_clones_estatales(self) -> None:
+        assert familia_bookmaker("caesars_sportsbook_nj") == "caesars"
+        assert familia_bookmaker("caesars_sportsbook_colorado") == "caesars"
+        assert familia_bookmaker("draftkings_old") == "draftkings"
+        assert familia_bookmaker("draftkings") == "draftkings"
+
+        clones = [
+            CuotaBookmaker1X2(
+                bookmaker_key="caesars_sportsbook_nj",
+                bookmaker_name="Caesars Sportsbook (NJ)",
+                odds_h=1.75,
+                odds_d=3.10,
+                odds_a=4.00,
+            ),
+            CuotaBookmaker1X2(
+                bookmaker_key="caesars_sportsbook_colorado",
+                bookmaker_name="Caesars Sportsbook (Colorado)",
+                odds_h=1.75,
+                odds_d=3.10,
+                odds_a=4.00,
+            ),
+            CuotaBookmaker1X2(
+                bookmaker_key="caesars_sportsbook_tennessee",
+                bookmaker_name="Caesars Sportsbook (Tennessee)",
+                odds_h=1.75,
+                odds_d=3.10,
+                odds_a=4.00,
+            ),
+            CuotaBookmaker1X2(
+                bookmaker_key="bet365",
+                bookmaker_name="Bet365",
+                odds_h=2.05,
+                odds_d=3.40,
+                odds_a=3.80,
+            ),
+            CuotaBookmaker1X2(
+                bookmaker_key="unibet",
+                bookmaker_name="Unibet",
+                odds_h=2.05,
+                odds_d=3.40,
+                odds_a=3.80,
+            ),
+        ]
+        dedup = deduplicar_bookmakers_por_familia(clones)
+        assert len(dedup) == 3
+        # Sin triple voto de Caesars, la mediana queda en Bet365/Unibet (2.05), no 1.75
+        consenso = agregar_cuotas_consenso(clones, estrategia=EstrategiaConsenso.MEDIANA)
+        assert consenso == (2.05, 3.4, 3.8)
 
 
 class TestParseoProveedores:

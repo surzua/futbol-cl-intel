@@ -219,6 +219,131 @@ def construir_registros_evaluacion_multimodal(
 
 
 @dataclass(frozen=True, slots=True)
+class ResultadoCalibracionTemperatura:
+    """Resultado de recalibración por temperatura en logits 1X2 (`p'_k ∝ p_k^(1/T)`)."""
+
+    temperatura: float
+    n_partidos: int
+    log_loss_antes: float
+    log_loss_despues: float
+    ece_antes: float
+    ece_despues: float
+    converged: bool
+
+
+def aplicar_temperatura_1x2(
+    probs: tuple[float, float, float],
+    temperatura: float,
+    *,
+    eps: float = 1e-12,
+) -> tuple[float, float, float]:
+    """Recalibra un vector de probabilidades 1X2 mediante *temperature scaling* (`T > 0`).
+
+    `T < 1.0` aumenta la nitidez (*sharpness*) cuando el modelo es sub-confiado en favoritos;
+    `T > 1.0` suaviza probabilidades sobre-confiadas; `T == 1.0` es la identidad exacta.
+    """
+    if not math.isfinite(temperatura) or temperatura <= 0.0:
+        raise ValueError(f"temperatura debe ser finita y > 0; recibido {temperatura}.")
+    if abs(temperatura - 1.0) <= 1e-12:
+        return probs
+    p_arr = np.clip(np.asarray(probs, dtype=np.float64), eps, 1.0)
+    logits = np.log(p_arr) / temperatura
+    logits = logits - float(np.max(logits))
+    exp_l = np.exp(logits)
+    norm = exp_l / float(np.sum(exp_l))
+    return (float(norm[0]), float(norm[1]), float(norm[2]))
+
+
+def calibrar_temperatura_1x2(
+    probs: Sequence[tuple[float, float, float]],
+    outcomes: Sequence[int],
+    *,
+    l2_reg: float = 0.05,
+    temp_bounds: tuple[float, float] = (0.55, 1.80),
+) -> ResultadoCalibracionTemperatura:
+    """Optimiza una temperatura escalar `T` minimizando Log-Loss + `0.5 * l2_reg * (ln T)^2`."""
+    if not probs or len(probs) != len(outcomes):
+        raise ValueError("probs y outcomes deben tener la misma longitud no vacía.")
+    if l2_reg < 0.0:
+        raise ValueError(f"l2_reg debe ser >= 0; recibido {l2_reg}.")
+
+    met_antes = resumen_evaluacion_1x2(probs, outcomes)
+    lo_log = math.log(temp_bounds[0])
+    hi_log = math.log(temp_bounds[1])
+
+    def objetivo(x: np.ndarray) -> float:
+        log_t = float(x[0])
+        temp = math.exp(log_t)
+        p_cal = [aplicar_temperatura_1x2(p, temp) for p in probs]
+        return log_loss_1x2(p_cal, outcomes) + 0.5 * l2_reg * (log_t**2)
+
+    res = minimize(
+        objetivo,
+        np.array([0.0], dtype=np.float64),
+        method="L-BFGS-B",
+        bounds=[(lo_log, hi_log)],
+        options={"maxiter": 100, "ftol": 1e-10},
+    )
+    temp_opt = math.exp(float(res.x[0]))
+    p_opt = [aplicar_temperatura_1x2(p, temp_opt) for p in probs]
+    met_despues = resumen_evaluacion_1x2(p_opt, outcomes)
+    return ResultadoCalibracionTemperatura(
+        temperatura=temp_opt,
+        n_partidos=len(probs),
+        log_loss_antes=met_antes.log_loss,
+        log_loss_despues=met_despues.log_loss,
+        ece_antes=met_antes.ece,
+        ece_despues=met_despues.ece,
+        converged=bool(res.success),
+    )
+
+
+def calibrar_temperatura_walk_forward(
+    probs: Sequence[tuple[float, float, float]],
+    outcomes: Sequence[int],
+    *,
+    min_entrenamiento: int = 160,
+    paso_recalibracion: int = 32,
+    l2_reg: float = 0.05,
+    temp_bounds: tuple[float, float] = (0.55, 1.80),
+) -> tuple[ResumenMetricas1X2, ResumenMetricas1X2, list[float]]:
+    """Evalúa *temperature scaling* estrictamente fuera de muestra en orden cronológico."""
+    if len(probs) != len(outcomes):
+        raise ValueError("probs y outcomes deben tener igual longitud.")
+    if len(probs) <= min_entrenamiento:
+        raise ValueError(
+            f"Se requieren más de {min_entrenamiento} observaciones (recibidas {len(probs)})."
+        )
+    if paso_recalibracion < 1:
+        raise ValueError("paso_recalibracion debe ser >= 1.")
+
+    probs_base_oos: list[tuple[float, float, float]] = []
+    probs_cal_oos: list[tuple[float, float, float]] = []
+    outs_oos: list[int] = []
+    temps: list[float] = []
+
+    for inicio in range(min_entrenamiento, len(probs), paso_recalibracion):
+        fin = min(inicio + paso_recalibracion, len(probs))
+        cal = calibrar_temperatura_1x2(
+            probs[:inicio],
+            outcomes[:inicio],
+            l2_reg=l2_reg,
+            temp_bounds=temp_bounds,
+        )
+        temps.append(cal.temperatura)
+        for p, y in zip(probs[inicio:fin], outcomes[inicio:fin], strict=True):
+            probs_base_oos.append(p)
+            probs_cal_oos.append(aplicar_temperatura_1x2(p, cal.temperatura))
+            outs_oos.append(int(y))
+
+    return (
+        resumen_evaluacion_1x2(probs_base_oos, outs_oos),
+        resumen_evaluacion_1x2(probs_cal_oos, outs_oos),
+        temps,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class ResultadoCalibracion:
     """Resultado de la calibración regularizada L2 de `(alpha_xi, tau)`."""
 

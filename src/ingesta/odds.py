@@ -64,6 +64,19 @@ MIN_OVERROUND_VALIDO: float = -0.05
 MAX_OVERROUND_VALIDO: float = 0.30
 TOLERANCIA_EMPAREJAMIENTO_HORAS_DEFAULT: float = 24.0
 _BOOKMAKERS_SHARP: frozenset[str] = frozenset({"pinnacle", "betfair_ex_eu", "betfair_ex_uk"})
+_PREFIJOS_FAMILIA_BOOKMAKER: tuple[tuple[str, str], ...] = (
+    ("caesars", "caesars"),
+    ("draftkings", "draftkings"),
+    ("betfair", "betfair"),
+    ("bet365", "bet365"),
+    ("bet_365", "bet365"),
+    ("espn_bet", "espn_bet"),
+    ("espnbet", "espn_bet"),
+    ("fanduel", "fanduel"),
+    ("unibet", "unibet"),
+    ("pointsbet", "pointsbet"),
+    ("pinnacle", "pinnacle"),
+)
 
 
 class EstrategiaConsenso(StrEnum):
@@ -71,6 +84,7 @@ class EstrategiaConsenso(StrEnum):
 
     MEDIANA = "mediana"
     PINNACLE_O_MEDIANA = "pinnacle_o_mediana"
+    MENOR_VIG = "menor_vig"
 
 
 class OddsConnector(Protocol):
@@ -308,24 +322,66 @@ def _es_triplete_cuotas_valido(
     return min_overround <= vig <= max_overround
 
 
+def familia_bookmaker(bookmaker_key: str) -> str:
+    """Agrupa clones regionales o legados bajo una sola familia de operador.
+
+    Evita que múltiples estados de una misma casa (ej. `caesars_sportsbook_nj`,
+    `caesars_sportsbook_colorado`, `caesars_sportsbook_tennessee`) o versiones legadas
+    (`draftkings_old` + `draftkings`) reciban votos múltiples en el consenso.
+    """
+    clave = _normalizar_bookmaker_key(bookmaker_key)
+    for prefijo, familia in _PREFIJOS_FAMILIA_BOOKMAKER:
+        if clave == prefijo or clave.startswith(f"{prefijo}_"):
+            return familia
+    return clave
+
+
+def deduplicar_bookmakers_por_familia(
+    bookmakers: Sequence[CuotaBookmaker1X2],
+) -> list[CuotaBookmaker1X2]:
+    """Retiene un único representante por familia de operador (priorizando menor margen *vig*)."""
+    mejor_por_familia: dict[str, CuotaBookmaker1X2] = {}
+    orden_familias: list[str] = []
+    for bm in bookmakers:
+        fam = familia_bookmaker(bm.bookmaker_key)
+        actual = mejor_por_familia.get(fam)
+        if actual is None:
+            mejor_por_familia[fam] = bm
+            orden_familias.append(fam)
+        else:
+            # Preferir menor overround (y versión no-legada en empate)
+            es_old_bm = "old" in bm.bookmaker_key
+            es_old_act = "old" in actual.bookmaker_key
+            if (es_old_bm, abs(bm.margen_vig)) < (es_old_act, abs(actual.margen_vig)):
+                mejor_por_familia[fam] = bm
+    return [mejor_por_familia[fam] for fam in orden_familias]
+
+
 def agregar_cuotas_consenso(
     bookmakers: Sequence[CuotaBookmaker1X2],
     *,
     estrategia: EstrategiaConsenso | str = EstrategiaConsenso.MEDIANA,
+    deduplicar_familias: bool = True,
 ) -> tuple[float, float, float]:
-    """Agrega múltiples casas en un único triplete 1X2 robusto a outliers."""
+    """Agrega múltiples casas en un único triplete 1X2 robusto a outliers y clones estatales."""
     if not bookmakers:
         raise ValueError("Se requiere al menos una casa de apuestas para calcular consenso.")
 
+    unicas = (
+        deduplicar_bookmakers_por_familia(bookmakers) if deduplicar_familias else list(bookmakers)
+    )
     estrategia_enum = EstrategiaConsenso(estrategia)
     if estrategia_enum == EstrategiaConsenso.PINNACLE_O_MEDIANA:
-        for bm in bookmakers:
+        for bm in unicas:
             if bm.bookmaker_key in _BOOKMAKERS_SHARP:
                 return bm.cuotas_1x2
+    elif estrategia_enum == EstrategiaConsenso.MENOR_VIG:
+        mejor = min(unicas, key=lambda b: abs(b.margen_vig))
+        return mejor.cuotas_1x2
 
-    o_h = float(statistics.median(bm.odds_h for bm in bookmakers))
-    o_d = float(statistics.median(bm.odds_d for bm in bookmakers))
-    o_a = float(statistics.median(bm.odds_a for bm in bookmakers))
+    o_h = float(statistics.median(bm.odds_h for bm in unicas))
+    o_d = float(statistics.median(bm.odds_d for bm in unicas))
+    o_a = float(statistics.median(bm.odds_a for bm in unicas))
     return (round(o_h, 4), round(o_d, 4), round(o_a, 4))
 
 
@@ -439,8 +495,8 @@ def parsear_cuotas_espn(
     if not bookmakers_por_clave:
         return None
 
-    lista_bm = tuple(bookmakers_por_clave.values())
-    consenso = agregar_cuotas_consenso(lista_bm, estrategia=estrategia)
+    lista_bm = tuple(deduplicar_bookmakers_por_familia(list(bookmakers_por_clave.values())))
+    consenso = agregar_cuotas_consenso(lista_bm, estrategia=estrategia, deduplicar_familias=False)
     if not _es_triplete_cuotas_valido(consenso):
         return None
 
@@ -995,6 +1051,7 @@ def enriquecer_partidos_con_cuotas(
     sobrescribir: bool = False,
     tolerancia_horas: float = TOLERANCIA_EMPAREJAMIENTO_HORAS_DEFAULT,
     strict_pre_kickoff: bool = True,
+    recalcular_consenso_familias: bool = True,
 ) -> list[RegistroPartido]:
     """Inyecta `cuotas_1x2` en `RegistroPartido` emparejando por `match_id` o `(equipos, fecha)`."""
     lista_cuotas: list[CuotaPartido1X2]
@@ -1029,7 +1086,16 @@ def enriquecer_partidos_con_cuotas(
             cuota = mejor
 
         if cuota is not None:
-            enriquecidos.append(replace(partido, cuotas_1x2=cuota.cuotas_consenso_1x2))
+            cuotas_finales = (
+                agregar_cuotas_consenso(
+                    cuota.bookmakers,
+                    estrategia=EstrategiaConsenso.MEDIANA,
+                    deduplicar_familias=True,
+                )
+                if (recalcular_consenso_familias and cuota.bookmakers)
+                else cuota.cuotas_consenso_1x2
+            )
+            enriquecidos.append(replace(partido, cuotas_1x2=cuotas_finales))
         else:
             enriquecidos.append(partido)
 

@@ -8,7 +8,12 @@ import pytest
 
 from evaluacion.metricas import log_loss_1x2, resultado_desde_goles
 from modelo.ajuste import ajustar_tasas, calcular_matriz_poisson
-from modelo.dixon_coles import DixonColesModel, PartidoHistorico
+from modelo.dixon_coles import (
+    DixonColesModel,
+    PartidoHistorico,
+    calcular_contexto_partido_causal,
+    enriquecer_partidos_con_contexto_causal,
+)
 
 
 def _generar_liga_sintetica(
@@ -431,3 +436,97 @@ class TestAjusteYPrediccionDixonColes:
             DixonColesModel(descuento_inter_temporada=0.0)
         with pytest.raises(ValueError, match="prior_ascendido"):
             DixonColesModel(prior_ascendido=-3.0)
+        with pytest.raises(ValueError, match="prior_grande"):
+            DixonColesModel(prior_grande=3.0)
+
+    def test_gradiente_y_ajuste_altitud_bilateral_prior_grande_l2_adaptativo_y_contexto(
+        self,
+    ) -> None:
+        base = _generar_liga_sintetica(seed=33, n_vueltas=3)
+        partidos = enriquecer_partidos_con_contexto_causal(base)
+        modelo = DixonColesModel(
+            xi=0.002,
+            l2_reg=2.5,
+            l2_reg_locales=8.0,
+            usar_factores_locales=True,
+            usar_altitud_bilateral=True,
+            usar_estadio_alternativo=True,
+            usar_descanso=True,
+            usar_incentivos_cierre=True,
+            prior_ascendido=-0.15,
+            prior_grande=0.18,
+            l2_adaptativo=True,
+        )
+
+        # Verificar gradiente analítico exacto con todas las covariables + L2 adaptativo
+        equipos = sorted({p.home_team for p in partidos} | {p.away_team for p in partidos})
+        idx = {e: i for i, e in enumerate(equipos)}
+        n_eq = len(equipos)
+        h_idx = np.array([idx[p.home_team] for p in partidos], dtype=np.int64)
+        a_idx = np.array([idx[p.away_team] for p in partidos], dtype=np.int64)
+        x_g = np.array([p.home_goals for p in partidos], dtype=np.int64)
+        y_g = np.array([p.away_goals for p in partidos], dtype=np.int64)
+        weights = np.linspace(0.5, 1.0, len(partidos), dtype=np.float64)
+        n_cov = len(modelo._nombres_covariables())
+        assert n_cov == 8
+
+        rng = np.random.default_rng(101)
+        cov_u = rng.normal(0.0, 0.5, size=(len(partidos), n_cov))
+        cov_v = rng.normal(0.0, 0.5, size=(len(partidos), n_cov))
+        att_prior = rng.normal(0.0, 0.1, size=n_eq)
+        def_prior = rng.normal(0.0, 0.1, size=n_eq)
+        l2_vec = np.linspace(2.5, 7.0, n_eq)
+
+        params = rng.normal(0.0, 0.1, size=3 + n_cov + 2 * (n_eq - 1))
+        params[2] = -0.04
+
+        kwargs = {
+            "n_equipos": n_eq,
+            "h_idx": h_idx,
+            "a_idx": a_idx,
+            "x_goals": x_g,
+            "y_goals": y_g,
+            "weights": weights,
+            "m_00": (x_g == 0) & (y_g == 0),
+            "m_10": (x_g == 1) & (y_g == 0),
+            "m_01": (x_g == 0) & (y_g == 1),
+            "m_11": (x_g == 1) & (y_g == 1),
+            "cov_u": cov_u,
+            "cov_v": cov_v,
+            "att_prior": att_prior,
+            "def_prior": def_prior,
+            "l2_vec": l2_vec,
+        }
+        _, grad_analitico = modelo._objetivo_y_gradiente(params, **kwargs)
+        eps = 1e-6
+        grad_num = np.zeros_like(params)
+        for i in range(len(params)):
+            p_p = params.copy()
+            p_m = params.copy()
+            p_p[i] += eps
+            p_m[i] -= eps
+            grad_num[i] = (
+                modelo._objetivo_y_gradiente(p_p, **kwargs)[0]
+                - modelo._objetivo_y_gradiente(p_m, **kwargs)[0]
+            ) / (2.0 * eps)
+        assert np.allclose(grad_analitico, grad_num, rtol=1e-5, atol=1e-6)
+
+        # Ajuste completo y predicción con contexto causal
+        modelo.fit(partidos)
+        assert modelo.converged_ is True
+        assert set(modelo.coeficientes_contexto.keys()) == set(modelo._nombres_covariables())
+        ctx = calcular_contexto_partido_causal(
+            partidos,
+            home_team="Colo-Colo",
+            away_team="Cobresal",
+            fecha_partido=date(2025, 1, 1),
+            season=2024,
+        )
+        pred = modelo.predict_rates(
+            "Colo-Colo",
+            "Cobresal",
+            congestion_h=ctx.congestion_h,
+            congestion_a=ctx.congestion_a,
+            diferencial_incentivos=ctx.diferencial_incentivos,
+        )
+        assert pred.lambda_h_base > 0.0 and pred.lambda_a_base > 0.0

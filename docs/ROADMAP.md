@@ -10,8 +10,8 @@ Plan operativo para llevar el pipeline desde el **core implementado + captura RS
 
 Antes de iniciar las fases operativas siguientes, el proyecto ya cuenta con:
 
-* **Vías A, B y C implementadas y probadas** (`157+ tests`, `ruff` limpio, CI en `.github/workflows/ci.yml`).
-* **Baseline walk-forward validado** sobre 1.200 partidos ESPN `chi.1` (2022–2026; Log-Loss `1.0262` con xG-blended + factores locales + prior de ascendido + descuento inter-temporada vs uniforme `1.0986` y mercado *devig* `1.0127`).
+* **Vías A, B y C implementadas y probadas** (`165 tests`, `ruff` limpio, CI en `.github/workflows/ci.yml`).
+* **Baseline walk-forward validado** sobre 1.200 partidos ESPN `chi.1` (2022–2026; Log-Loss **`1.0240`** con xG-blended + altitud bilateral + localía prestada + priors jerárquicos + L2 adaptativo + descanso/incentivos de cierre vs uniforme `1.0986` y mercado *devig* con familias deduplicadas **`1.0108`**).
 * **Captura RSS *shadow mode* en operación:** `cron-job.org` → `.github/workflows/capture-rss.yml` → rama huérfana *append-only* `data-shadow` (`rss/noticias_raw.jsonl`, 6 medios chilenos).
 
 ---

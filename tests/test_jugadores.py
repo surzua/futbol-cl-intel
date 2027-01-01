@@ -152,8 +152,15 @@ class TestNormalizacionNombresYPosiciones:
         assert normalizar_posicion("GK") == PosicionJugador.ARQUERO
         assert normalizar_posicion("Arquero") == PosicionJugador.ARQUERO
         assert normalizar_posicion("CB") == PosicionJugador.DEFENSA
+        assert normalizar_posicion("CD-L") == PosicionJugador.DEFENSA
+        assert normalizar_posicion("CD-R") == PosicionJugador.DEFENSA
+        assert normalizar_posicion("SW") == PosicionJugador.DEFENSA
         assert normalizar_posicion("Midfielder") == PosicionJugador.MEDIOCAMPO
+        assert normalizar_posicion("AM-L") == PosicionJugador.MEDIOCAMPO
+        assert normalizar_posicion("DM") == PosicionJugador.MEDIOCAMPO
         assert normalizar_posicion("ST") == PosicionJugador.DELANTERO
+        assert normalizar_posicion("CF-L") == PosicionJugador.DELANTERO
+        assert normalizar_posicion("RF") == PosicionJugador.DELANTERO
         assert normalizar_posicion(None) == PosicionJugador.MEDIOCAMPO
 
 

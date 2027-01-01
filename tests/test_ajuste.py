@@ -132,6 +132,29 @@ class TestTechoTanhNoticias:
         res_baja_def_visita = ajustar_tasas(1.5, 1.1, delta_xi_a_def=-0.2)
         assert res_baja_def_visita.lambda_h_adj > 1.5
 
+    def test_cambio_dt_pretemporada_no_penaliza_pero_crisis_si(self) -> None:
+        cutoff = datetime(2027, 1, 15, 18, 0, tzinfo=UTC)
+        ev_pretemp = NewsEvent(
+            categoria=CategoriaEvento.CAMBIO_DT,
+            equipo="Audax Italiano",
+            p_ausencia=0.0,
+            fuentes=["RedGol", "Emol Deportes"],
+            fuente_oficial=True,
+            timestamp_utc=cutoff - timedelta(hours=4),
+            resumen="Audax Italiano oficializó a su nuevo entrenador para la temporada 2027.",
+        )
+        ev_crisis = NewsEvent(
+            categoria=CategoriaEvento.CAMBIO_DT,
+            equipo="Audax Italiano",
+            p_ausencia=0.0,
+            fuentes=["RedGol", "Emol Deportes"],
+            fuente_oficial=True,
+            timestamp_utc=cutoff - timedelta(hours=4),
+            resumen="Audax Italiano despidió al DT y asume un interino de emergencia.",
+        )
+        assert calcular_score_noticias([ev_pretemp], cutoff_ts=cutoff) == 0.0
+        assert calcular_score_noticias([ev_crisis], cutoff_ts=cutoff) < 0.0
+
 
 class TestMatrizPoisson:
     """Verifica normalización 1X2 == 1.0, simetría y marcador más probable."""

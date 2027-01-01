@@ -8,9 +8,12 @@ import pytest
 from features.delta_xi import (
     AusenciaXI,
     PerfilJugadorXI,
+    SuspensionDeterminista,
     calcular_delta_xi,
+    calcular_suspensiones_deterministas,
     construir_ausencias_desde_eventos,
 )
+from ingesta.stats import EventoDisciplinario, RegistroPartido, parsear_eventos_espn
 from noticias.schemas import CategoriaEvento, NewsEvent
 
 
@@ -314,3 +317,140 @@ class TestConstruirAusenciasDesdeEventosYPlanilla:
         assert math.isclose(d_fuerte, -(0.22 - 0.18), abs_tol=1e-12)
         assert math.isclose(d_juvenil, -(0.22 - 0.06), abs_tol=1e-12)
         assert d_juvenil < d_fuerte
+
+
+class TestMotorDeterministaSuspensiones:
+    """Valida extracción de tarjetas ESPN y deducción automática de suspensiones T-24h."""
+
+    def test_parsea_tarjetas_espn_y_deduce_roja_y_quinta_amarilla(self) -> None:
+        payload_espn = {
+            "events": [
+                {
+                    "id": "9001",
+                    "date": "2026-05-01T21:00:00Z",
+                    "season": {"year": 2026},
+                    "competitions": [
+                        {
+                            "status": {"type": {"name": "STATUS_FULL_TIME"}},
+                            "competitors": [
+                                {
+                                    "homeAway": "home",
+                                    "score": "1",
+                                    "team": {"id": "10", "displayName": "Cobresal"},
+                                },
+                                {
+                                    "homeAway": "away",
+                                    "score": "0",
+                                    "team": {"id": "20", "displayName": "Palestino"},
+                                },
+                            ],
+                            "details": [
+                                {
+                                    "redCard": True,
+                                    "yellowCard": False,
+                                    "clock": {"value": 3600.0},
+                                    "team": {"id": "10"},
+                                    "athletesInvolved": [{"id": "A1", "fullName": "José Tiznado"}],
+                                },
+                                {
+                                    "redCard": False,
+                                    "yellowCard": True,
+                                    "clock": {"value": 1800.0},
+                                    "team": {"id": "10"},
+                                    "athletesInvolved": [
+                                        {"id": "A2", "fullName": "Christian Moreno"}
+                                    ],
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        partidos_parseados = parsear_eventos_espn(payload_espn)
+        assert len(partidos_parseados) == 1
+        assert len(partidos_parseados[0].eventos_disciplinarios) == 2
+
+        # Agregar 4 partidos previos donde Christian Moreno (A2) ya acumuló 4 amarillas
+        previos = [
+            RegistroPartido(
+                match_id=f"PREV-{i}",
+                season=2026,
+                fecha_utc=datetime(2026, 4, i, 20, 0, tzinfo=UTC),
+                home_team="Cobresal",
+                away_team="Audax Italiano",
+                home_goals=1,
+                away_goals=1,
+                eventos_disciplinarios=(
+                    EventoDisciplinario(
+                        equipo="Cobresal",
+                        jugador="Christian Moreno",
+                        athlete_id="A2",
+                        es_amarilla=True,
+                        minuto=30,
+                    ),
+                ),
+            )
+            for i in range(1, 5)
+        ]
+
+        cutoff = datetime(2026, 5, 7, 18, 0, tzinfo=UTC)
+        suspensiones = calcular_suspensiones_deterministas(
+            previos + partidos_parseados,
+            equipo="Cobresal",
+            season=2026,
+            cutoff_ts=cutoff,
+        )
+        por_id = {s.athlete_id: s for s in suspensiones}
+        assert set(por_id.keys()) == {"A1", "A2"}
+        assert por_id["A1"].motivo == "tarjeta_roja_fecha_previa"
+        assert por_id["A2"].motivo == "acumulacion_5_amarillas"
+
+        # En T-24h sin ninguna noticia RSS, δ_XI refleja p_ausencia=1.0 vía athlete_id
+        plantel = [
+            PerfilJugadorXI(
+                jugador="J. Tiznado",
+                equipo="Cobresal",
+                valor_of=0.04,
+                valor_def=0.22,
+                reemplazo_valor_of=0.03,
+                reemplazo_valor_def=0.14,
+                athlete_id="A1",
+            ),
+            PerfilJugadorXI(
+                jugador="C. Moreno",
+                equipo="Cobresal",
+                valor_of=0.05,
+                valor_def=0.20,
+                reemplazo_valor_of=0.04,
+                reemplazo_valor_def=0.15,
+                athlete_id="A2",
+            ),
+        ]
+        ausencias, cubiertos = construir_ausencias_desde_eventos(
+            equipo="Cobresal",
+            plantel=plantel,
+            eventos=(),
+            suspensiones_deterministas=suspensiones,
+            cutoff_ts=cutoff,
+        )
+        assert len(ausencias) == 2
+        assert all(a.p_ausencia == 1.0 for a in ausencias)
+        assert cubiertos == []
+
+        # Rechaza suspensiones con fecha posterior a cutoff_ts (anti-leakage)
+        susp_futura = SuspensionDeterminista(
+            equipo="Cobresal",
+            jugador="José Tiznado",
+            athlete_id="A1",
+            motivo="tarjeta_roja_fecha_previa",
+            fecha_partido_utc=cutoff + timedelta(hours=1),
+        )
+        with pytest.raises(ValueError, match="data leakage"):
+            construir_ausencias_desde_eventos(
+                equipo="Cobresal",
+                plantel=plantel,
+                suspensiones_deterministas=[susp_futura],
+                cutoff_ts=cutoff,
+                strict_cutoff=True,
+            )

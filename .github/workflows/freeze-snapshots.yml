@@ -134,12 +134,19 @@ jobs:
             --events-input shadow_data/interim/eventos_deduplicados.jsonl \
             --squads-input "$SQUADS_IN" \
             --usar-factores-locales \
+            --usar-altitud-bilateral \
+            --usar-estadio-alternativo \
+            --usar-descanso \
+            --incluir-copas-descanso \
+            --usar-incentivos-cierre \
             --peso-xg 0.75 \
             --usar-xg-proxy-tiros \
             --xi 0.0025 \
             --l2-reg 2.5 \
             --l2-reg-locales 8.0 \
+            --l2-adaptativo \
             --prior-ascendido -0.15 \
+            --prior-grande 0.18 \
             --descuento-inter-temporada 0.75 \
             --cache-dir data/raw/espn \
             --wait-lineup-until-minutes "$INPUT_WAIT_LINEUP" \

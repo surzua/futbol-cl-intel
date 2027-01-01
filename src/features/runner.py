@@ -30,7 +30,7 @@ from pathlib import Path
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
-from features.delta_xi import PerfilJugadorXI
+from features.delta_xi import PerfilJugadorXI, calcular_suspensiones_deterministas
 from features.planteles import DEFAULT_SQUADS_PATH, cargar_planteles_xi_json
 from features.schemas import HorizonteSnapshot
 from features.shadow_mode import ResultadoShadowSnapshot, generar_y_congelar_snapshot
@@ -57,8 +57,12 @@ from modelo.dixon_coles import (
     L2_REG_XG_DEFAULT,
     PESO_XG_PROD_DEFAULT,
     PRIOR_ASCENDIDO_DEFAULT,
+    PRIOR_GRANDE_DEFAULT,
     XI_XG_DEFAULT,
     DixonColesModel,
+    PartidoHistorico,
+    calcular_contexto_partido_causal,
+    enriquecer_partidos_con_contexto_causal,
 )
 from noticias.schemas import NewsEvent
 
@@ -469,10 +473,17 @@ def ejecutar_ciclo_shadow(
     l2_reg: float = L2_REG_XG_DEFAULT,
     l2_reg_locales: float | None = L2_REG_LOCALES_DEFAULT,
     usar_factores_locales: bool = True,
+    usar_altitud_bilateral: bool = True,
+    usar_estadio_alternativo: bool = True,
+    usar_descanso: bool = True,
+    usar_incentivos_cierre: bool = True,
     peso_xg: float = PESO_XG_PROD_DEFAULT,
     usar_xg_proxy_tiros: bool = True,
     prior_ascendido: float = PRIOR_ASCENDIDO_DEFAULT,
+    prior_grande: float = PRIOR_GRANDE_DEFAULT,
+    l2_adaptativo: bool = True,
     descuento_inter_temporada: float = DESCUENTO_INTER_TEMPORADA_DEFAULT,
+    incluir_copas_descanso: bool = False,
     alpha_xi: float = 1.0,
     tau: float = TAU_DEFAULT,
     kappa: float = KAPPA_DEFAULT,
@@ -564,6 +575,9 @@ def ejecutar_ciclo_shadow(
 
     modelo_entrenado = False
     modelo: DixonColesModel | None = None
+    historico: list[RegistroPartido] = []
+    train_matches_base: list[PartidoHistorico] = []
+    partidos_copas: list[tuple[datetime, str]] = []
     n_partidos_train = 0
 
     if pendientes or entrenar_siempre:
@@ -580,19 +594,44 @@ def ejecutar_ciclo_shadow(
                 f"Partidos históricos insuficientes para entrenar Dixon-Coles: "
                 f"{n_partidos_train} < mínimo requerido ({min_partidos_entrenamiento})."
             )
+        if usar_descanso and incluir_copas_descanso:
+            fetch_copas = getattr(connector, "fetch_cup_match_dates", None)
+            if callable(fetch_copas):
+                try:
+                    raw_copas = fetch_copas(temps_train, usar_cache=usar_cache_pasadas)
+                    partidos_copas = [(dt, eq) for dt, eq in raw_copas if dt < ref_utc]
+                except Exception as exc:
+                    logger.warning("Error consultando calendario de copas; omitiendo: %s", exc)
+                    partidos_copas = []
+
         if usar_xg_proxy_tiros and peso_xg > 0.0:
             est_xg = EstimadorXGPorTiros.fit(historico)
-            train_matches = [est_xg.a_partido_historico(r) for r in historico]
+            train_matches_base = [est_xg.a_partido_historico(r) for r in historico]
         else:
-            train_matches = [r.a_partido_historico() for r in historico]
+            train_matches_base = [r.a_partido_historico() for r in historico]
+
+        train_matches = (
+            enriquecer_partidos_con_contexto_causal(
+                train_matches_base,
+                partidos_copas=partidos_copas,
+            )
+            if (usar_descanso or usar_incentivos_cierre)
+            else train_matches_base
+        )
         temp_ref = fixtures[0].season if fixtures else ref_utc.year
         modelo = DixonColesModel(
             xi=xi,
             l2_reg=l2_reg,
             l2_reg_locales=l2_reg_locales,
             usar_factores_locales=usar_factores_locales,
+            usar_altitud_bilateral=usar_altitud_bilateral,
+            usar_estadio_alternativo=usar_estadio_alternativo,
+            usar_descanso=usar_descanso,
+            usar_incentivos_cierre=usar_incentivos_cierre,
             peso_xg=peso_xg,
             prior_ascendido=prior_ascendido,
+            prior_grande=prior_grande,
+            l2_adaptativo=l2_adaptativo,
             descuento_inter_temporada=descuento_inter_temporada,
         ).fit(
             train_matches,
@@ -658,6 +697,34 @@ def ejecutar_ciclo_shadow(
                 n_bookmakers=1,
             )
 
+        susp_h = calcular_suspensiones_deterministas(
+            historico,
+            equipo=fx.home_team,
+            season=fx.season,
+            cutoff_ts=ref_utc,
+            strict_cutoff=True,
+        )
+        susp_a = calcular_suspensiones_deterministas(
+            historico,
+            equipo=fx.away_team,
+            season=fx.season,
+            cutoff_ts=ref_utc,
+            strict_cutoff=True,
+        )
+
+        ctx_fx = (
+            calcular_contexto_partido_causal(
+                train_matches_base,
+                home_team=fx.home_team,
+                away_team=fx.away_team,
+                fecha_partido=fx.kickoff_ts,
+                season=fx.season,
+                partidos_copas=partidos_copas,
+            )
+            if (usar_descanso or usar_incentivos_cierre)
+            else None
+        )
+
         try:
             res_shadow = generar_y_congelar_snapshot(
                 match_id=fx.match_id,
@@ -670,11 +737,16 @@ def ejecutar_ciclo_shadow(
                 eventos=eventos_validos,
                 plantel_h=planteles.get(fx.home_team, ()),
                 plantel_a=planteles.get(fx.away_team, ()),
+                suspensiones_h=susp_h,
+                suspensiones_a=susp_a,
                 planilla_confirmada_h=plan_h,
                 planilla_confirmada_a=plan_a,
                 planilla_confirmada_h_ids=plan_h_ids,
                 planilla_confirmada_a_ids=plan_a_ids,
                 estadio=fx.estadio,
+                congestion_h=ctx_fx.congestion_h if ctx_fx is not None else 0.0,
+                congestion_a=ctx_fx.congestion_a if ctx_fx is not None else 0.0,
+                diferencial_incentivos=ctx_fx.diferencial_incentivos if ctx_fx is not None else 0.0,
                 store=None if dry_run else store,
                 strict_cutoff=True,
                 alpha_xi=alpha_xi,
@@ -955,6 +1027,48 @@ def _construir_parser_cli() -> argparse.ArgumentParser:
         help=f"Prior log-rate para recién ascendidos (default: {PRIOR_ASCENDIDO_DEFAULT}).",
     )
     parser.add_argument(
+        "--prior-grande",
+        type=float,
+        default=PRIOR_GRANDE_DEFAULT,
+        help=f"Prior estructural para clubes grandes (default: {PRIOR_GRANDE_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--l2-adaptativo",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Escala regularización L2 según masa efectiva de partidos por club (default: True).",
+    )
+    parser.add_argument(
+        "--usar-altitud-bilateral",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Aplica choque de altura y bajada al llano en λ_H y λ_A (default: True).",
+    )
+    parser.add_argument(
+        "--usar-estadio-alternativo",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Ajusta localía cuando el club juega en estadio prestado/alternativo (default: True).",
+    )
+    parser.add_argument(
+        "--usar-descanso",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Incluye covariable de congestión de calendario (<=4.5 días descanso, default: True).",
+    )
+    parser.add_argument(
+        "--incluir-copas-descanso",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Cruza Libertadores/Sudamericana/Copa Chile para descanso (default: True).",
+    )
+    parser.add_argument(
+        "--usar-incentivos-cierre",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Incluye diferencial causal de incentivos en las últimas 4 fechas (default: True).",
+    )
+    parser.add_argument(
         "--descuento-inter-temporada",
         type=float,
         default=DESCUENTO_INTER_TEMPORADA_DEFAULT,
@@ -1040,10 +1154,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         l2_reg=args.l2_reg,
         l2_reg_locales=args.l2_reg_locales,
         usar_factores_locales=args.usar_factores_locales,
+        usar_altitud_bilateral=args.usar_altitud_bilateral,
+        usar_estadio_alternativo=args.usar_estadio_alternativo,
+        usar_descanso=args.usar_descanso,
+        usar_incentivos_cierre=args.usar_incentivos_cierre,
         peso_xg=args.peso_xg,
         usar_xg_proxy_tiros=args.usar_xg_proxy_tiros,
         prior_ascendido=args.prior_ascendido,
+        prior_grande=args.prior_grande,
+        l2_adaptativo=args.l2_adaptativo,
         descuento_inter_temporada=args.descuento_inter_temporada,
+        incluir_copas_descanso=args.incluir_copas_descanso,
         entrenar_siempre=args.always_train,
         dry_run=args.dry_run,
     )

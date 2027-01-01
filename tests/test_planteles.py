@@ -6,6 +6,7 @@ from pathlib import Path
 
 from features.planteles import (
     ConfigPlantelesXI,
+    aplicar_alineaciones_recientes,
     archivo_planteles_vigente,
     cargar_planteles_xi_json,
     construir_perfiles_planteles,
@@ -21,7 +22,11 @@ from features.runner import (
 from features.schemas import HorizonteSnapshot
 from features.shadow_mode import generar_y_congelar_snapshot
 from features.store import TemporalFeatureStore
-from ingesta.jugadores import EstadisticaJugador, PosicionJugador
+from ingesta.jugadores import (
+    EstadisticaJugador,
+    PosicionJugador,
+    consolidar_planteles_temporada,
+)
 from ingesta.stats import AlineacionPartido, JugadorAlineacion, PartidoProgramado, RegistroPartido
 from modelo.dixon_coles import DixonColesModel
 from noticias.schemas import CategoriaEvento, NewsEvent
@@ -278,6 +283,154 @@ class TestPipelinePlantelesXI:
             )
             is False
         )
+
+    def test_retorno_prestamo_no_desplaza_titular_y_piso_delta_cero(self) -> None:
+        # Titular real en Colo-Colo 2026 (1800 min) vs juvenil que jugó 2400 min a préstamo
+        previos = [
+            EstadisticaJugador(
+                athlete_id="TIT-1",
+                nombre="Fernando de Paul",
+                equipo="Colo-Colo",
+                season=2026,
+                posicion=PosicionJugador.ARQUERO,
+                apariciones=20,
+                titularidades=20,
+                minutos=1800.0,
+                atajadas=60.0,
+                goles_recibidos=18.0,
+                enriquecido_core=True,
+            ),
+            EstadisticaJugador(
+                athlete_id="LOAN-1",
+                nombre="Arquero Prestamo",
+                equipo="Deportes La Serena",
+                season=2026,
+                posicion=PosicionJugador.ARQUERO,
+                apariciones=28,
+                titularidades=28,
+                minutos=2520.0,
+                atajadas=40.0,
+                goles_recibidos=45.0,
+                enriquecido_core=True,
+            ),
+        ]
+        actuales = [
+            EstadisticaJugador(
+                athlete_id="TIT-1",
+                nombre="Fernando de Paul",
+                equipo="Colo-Colo",
+                season=2027,
+                posicion=PosicionJugador.ARQUERO,
+                minutos=0.0,
+            ),
+            EstadisticaJugador(
+                athlete_id="LOAN-1",
+                nombre="Arquero Prestamo",
+                equipo="Colo-Colo",
+                season=2027,
+                posicion=PosicionJugador.ARQUERO,
+                minutos=0.0,
+            ),
+        ]
+        consolidados = consolidar_planteles_temporada(actuales, previos=previos)
+        xi = seleccionar_xi_habitual_club(consolidados)
+        arqueros_xi = [j for j in xi if j.posicion == PosicionJugador.ARQUERO]
+        assert len(arqueros_xi) == 1
+        assert arqueros_xi[0].athlete_id == "TIT-1"
+
+        # Ningún perfil construido puede tener impacto de baja negativo (DELTA_JUGADOR_MIN = 0.0)
+        planteles = construir_perfiles_planteles(consolidados)
+        for perfil in planteles["Colo-Colo"]:
+            assert perfil.impacto_baja_of >= 0.0
+            assert perfil.impacto_baja_def >= 0.0
+
+    def test_alineaciones_recientes_corrigen_posicion_y_priorizan_xi_vigente(self) -> None:
+        jugadores = [
+            EstadisticaJugador(
+                athlete_id="RB-1",
+                nombre="Fabián Hormazábal",
+                equipo="Universidad de Chile",
+                season=2026,
+                posicion=PosicionJugador.DELANTERO,  # Etiqueta errónea en roster ESPN
+                apariciones=25,
+                titularidades=25,
+                minutos=2200.0,
+            ),
+            EstadisticaJugador(
+                athlete_id="GK-OLD",
+                nombre="Arquero Anterior",
+                equipo="Universidad de Chile",
+                season=2026,
+                posicion=PosicionJugador.ARQUERO,
+                apariciones=15,
+                titularidades=15,
+                minutos=1350.0,
+            ),
+            EstadisticaJugador(
+                athlete_id="GK-NEW",
+                nombre="Arquero Vigente",
+                equipo="Universidad de Chile",
+                season=2026,
+                posicion=PosicionJugador.ARQUERO,
+                apariciones=10,
+                titularidades=10,
+                minutos=900.0,
+            ),
+        ]
+        al = AlineacionPartido(
+            event_id="EV-99",
+            home_team="Universidad de Chile",
+            away_team="Colo-Colo",
+            titulares_home=("Fabián Hormazábal", "Arquero Vigente"),
+            jugadores_home=(
+                JugadorAlineacion(
+                    nombre="Fabián Hormazábal",
+                    athlete_id="RB-1",
+                    posicion="RB",
+                    titular=True,
+                ),
+                JugadorAlineacion(
+                    nombre="Arquero Vigente",
+                    athlete_id="GK-NEW",
+                    posicion="G",
+                    titular=True,
+                ),
+            ),
+        )
+        enriquecidos = aplicar_alineaciones_recientes(jugadores, [al])
+        por_id = {j.athlete_id: j for j in enriquecidos}
+        assert por_id["RB-1"].posicion == PosicionJugador.DEFENSA
+        assert (por_id["GK-NEW"].peso_titularidad_reciente or 0.0) > 0.0
+        xi = seleccionar_xi_habitual_club(enriquecidos)
+        arqueros = [j for j in xi if j.posicion == PosicionJugador.ARQUERO]
+        assert [a.athlete_id for a in arqueros] == ["GK-NEW"]
+
+    def test_ascendido_activa_xi_tras_primera_fecha_con_minutos_parciales(self) -> None:
+        # Tras Fecha 1, un titular reemplazado a los 65 min tiene <90 min pero 1 titularidad
+        jugadores = [
+            EstadisticaJugador(
+                athlete_id="ASC-1",
+                nombre="Titular Ascendido",
+                equipo="Cobreloa",
+                season=2027,
+                posicion=PosicionJugador.MEDIOCAMPO,
+                apariciones=1,
+                titularidades=1,
+                minutos=65.0,
+            ),
+            EstadisticaJugador(
+                athlete_id="ASC-0",
+                nombre="Sin Debut",
+                equipo="Cobreloa",
+                season=2027,
+                posicion=PosicionJugador.MEDIOCAMPO,
+                apariciones=0,
+                titularidades=0,
+                minutos=0.0,
+            ),
+        ]
+        xi = seleccionar_xi_habitual_club(jugadores)
+        assert [j.athlete_id for j in xi] == ["ASC-1"]
 
 
 class TestIntegracionDeltaXIEnShadowYRunner:

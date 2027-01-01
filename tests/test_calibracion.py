@@ -9,7 +9,10 @@ import pytest
 
 from evaluacion.calibracion import (
     RegistroEvaluacionMultimodal,
+    aplicar_temperatura_1x2,
     calibrar_hiperparametros_ajuste,
+    calibrar_temperatura_1x2,
+    calibrar_temperatura_walk_forward,
     calibrar_walk_forward_ajuste,
     construir_registros_evaluacion_multimodal,
     ejecutar_ablacion_multimodal,
@@ -186,6 +189,36 @@ class TestCalibracionYRegularizacionL2:
         assert met_base.n_partidos == 80
         assert met_cal.n_partidos == 80
         assert met_cal.log_loss < met_base.log_loss
+
+    def test_calibracion_temperatura_corrige_subdispersion_fuera_de_muestra(self) -> None:
+        rng = np.random.default_rng(2027)
+        probs_reales = []
+        probs_subconf = []
+        outcomes = []
+        for _ in range(300):
+            # Probabilidades reales nítidas suavizadas artificialmente (T=1.5)
+            raw = rng.dirichlet([0.6, 0.5, 0.6])
+            p_real = (float(raw[0]), float(raw[1]), float(raw[2]))
+            y = int(rng.choice(3, p=raw))
+            probs_reales.append(p_real)
+            probs_subconf.append(aplicar_temperatura_1x2(p_real, 1.5))
+            outcomes.append(y)
+
+        cal = calibrar_temperatura_1x2(probs_subconf, outcomes, l2_reg=0.01)
+        assert cal.converged is True
+        assert cal.temperatura < 0.85
+        assert cal.log_loss_despues < cal.log_loss_antes
+
+        met_antes, met_desp, temps = calibrar_temperatura_walk_forward(
+            probs_subconf,
+            outcomes,
+            min_entrenamiento=120,
+            paso_recalibracion=60,
+            l2_reg=0.01,
+        )
+        assert len(temps) == 3
+        assert all(t < 0.90 for t in temps)
+        assert met_desp.log_loss < met_antes.log_loss
 
 
 class TestAblacionMultimodal:

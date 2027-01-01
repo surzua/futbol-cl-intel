@@ -22,8 +22,9 @@ Uso CLI:
 import argparse
 import json
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Any
 import numpy as np
 
 from features.delta_xi import PerfilJugadorXI
+from ingesta.catalogo import buscar_equipo
 from ingesta.jugadores import (
     ESPNPlayerStatsConnector,
     EstadisticaJugador,
@@ -39,7 +41,10 @@ from ingesta.jugadores import (
     cargar_estadisticas_jugadores_csv,
     cargar_estadisticas_jugadores_jsonl,
     consolidar_planteles_temporada,
+    normalizar_posicion,
 )
+from ingesta.stats import AlineacionPartido, ESPNChileConnector
+from noticias.deduplicador import jugadores_coinciden
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +59,11 @@ MIN_MINUTOS_MUESTRA_PRIOR: float = 180.0
 
 ESCALA_OF_LOG_LAMBDA: float = 0.22
 ESCALA_DEF_LOG_LAMBDA: float = 0.50  # Calibrado para igualar dispersión de Δdef con Δof
-DELTA_JUGADOR_MIN: float = -0.08
+DELTA_JUGADOR_MIN: float = 0.0  # Una baja involuntaria de titular nunca bonifica λ
 DELTA_JUGADOR_MAX: float = 0.18
+MIN_MINUTOS_TITULAR_FALLBACK: float = 45.0
+ULTIMOS_PARTIDOS_LINEUP_DEFAULT: int = 6
+DECAIMIENTO_LINEUP_PARTIDO: float = 0.82
 
 # Baselines de respaldo por posición en escala bruta por 90 min (si la muestra de liga es pequeña)
 _PRIOR_BRUTO_DEFAULT: dict[PosicionJugador, tuple[float, float]] = {
@@ -205,10 +213,106 @@ def calcular_priors_posicionales(
     return priors
 
 
-def _score_actividad_xi(j: EstadisticaJugador) -> tuple[float, int, float, str]:
-    """Clave de ordenamiento para elegir titulares habituales por minutos y titularidades."""
-    score = j.minutos + 45.0 * j.titularidades
-    return (score, j.titularidades, j.minutos, j.nombre)
+def _canonicalizar_equipo_seguro(nombre: str) -> str:
+    club = buscar_equipo(nombre)
+    return club.nombre_oficial if club is not None else nombre.strip()
+
+
+def aplicar_alineaciones_recientes(
+    jugadores: Sequence[EstadisticaJugador],
+    alineaciones: Sequence[AlineacionPartido],
+    *,
+    decaimiento_partido: float = DECAIMIENTO_LINEUP_PARTIDO,
+) -> list[EstadisticaJugador]:
+    """Enriquece `peso_titularidad_reciente` y posición real desde planillas `summary`.
+
+    Las alineaciones deben venir ordenadas cronológicamente (la más antigua primero,
+    la más reciente al final). Permite identificar el XI titular vigente de cada club
+    sin contaminación por retornos de préstamo ni errores del endpoint `roster`, y
+    corrige posiciones estáticas mal etiquetadas (p. ej. laterales listados como `F`).
+    """
+    if not jugadores or not alineaciones:
+        return list(jugadores)
+
+    # Agrupar listas de titulares por club preservando orden cronológico
+    partidos_por_club: dict[
+        str, list[tuple[tuple[str, ...], tuple[str, ...], dict[str, PosicionJugador]]]
+    ] = defaultdict(list)
+    for al in alineaciones:
+        for equipo_raw, jug_lista in (
+            (al.home_team, al.jugadores_home),
+            (al.away_team, al.jugadores_away),
+        ):
+            if not equipo_raw:
+                continue
+            titulares = [j for j in jug_lista if j.titular]
+            if not titulares:
+                continue
+            eq = _canonicalizar_equipo_seguro(equipo_raw)
+            ids = tuple(j.athlete_id for j in titulares if j.athlete_id)
+            nombres = tuple(j.nombre for j in titulares)
+            pos_mapa: dict[str, PosicionJugador] = {}
+            for j in titulares:
+                if j.posicion and j.posicion.strip().upper() not in {"SUB", "BENCH"}:
+                    pos_norm = normalizar_posicion(j.posicion)
+                    if j.athlete_id:
+                        pos_mapa[f"id:{j.athlete_id}"] = pos_norm
+                    pos_mapa[f"n:{j.nombre}"] = pos_norm
+            partidos_por_club[eq].append((ids, nombres, pos_mapa))
+
+    if not partidos_por_club:
+        return list(jugadores)
+
+    actualizados: list[EstadisticaJugador] = []
+    for jugador in jugadores:
+        eq = _canonicalizar_equipo_seguro(jugador.equipo)
+        historial_club = partidos_por_club.get(eq)
+        if not historial_club:
+            actualizados.append(jugador)
+            continue
+
+        peso_total = 0.0
+        pos_conteo: Counter[PosicionJugador] = Counter()
+        n_partidos = len(historial_club)
+        for idx, (ids_partido, nombres_partido, pos_mapa) in enumerate(historial_club):
+            antiguedad = (n_partidos - 1) - idx
+            coincide_id = jugador.athlete_id is not None and jugador.athlete_id in ids_partido
+            nombre_match: str | None = None
+            if not coincide_id:
+                for n_xi in nombres_partido:
+                    if jugadores_coinciden(jugador.nombre, n_xi):
+                        nombre_match = n_xi
+                        break
+            if coincide_id or nombre_match is not None:
+                peso_total += decaimiento_partido**antiguedad
+                if coincide_id and jugador.athlete_id and f"id:{jugador.athlete_id}" in pos_mapa:
+                    pos_conteo[pos_mapa[f"id:{jugador.athlete_id}"]] += 1
+                elif nombre_match is not None and f"n:{nombre_match}" in pos_mapa:
+                    pos_conteo[pos_mapa[f"n:{nombre_match}"]] += 1
+
+        updates: dict[str, Any] = {"peso_titularidad_reciente": round(peso_total, 4)}
+        if pos_conteo:
+            updates["posicion"] = pos_conteo.most_common(1)[0][0]
+        actualizados.append(jugador.model_copy(update=updates))
+
+    return actualizados
+
+
+def _score_actividad_xi(j: EstadisticaJugador) -> tuple[float, float, int, float, str]:
+    """Clave de ordenamiento para elegir titulares habituales del club.
+
+    Prioridad:
+        1. `peso_titularidad_reciente` (planillas confirmadas recientes del propio club).
+        2. `minutos_en_club` + `45 * titularidades_en_club` (evita desplazamientos por
+           retornos de préstamo con muchos minutos en otro club).
+        3. `minutos` + `45 * titularidades` (respaldo para refuerzos en clubes nuevos).
+    """
+    peso_rec = j.peso_titularidad_reciente if j.peso_titularidad_reciente is not None else 0.0
+    min_club = j.minutos if j.minutos_en_club is None else j.minutos_en_club
+    tit_club = j.titularidades if j.titularidades_en_club is None else j.titularidades_en_club
+    score_club = min_club + 45.0 * tit_club
+    score_total = j.minutos + 45.0 * j.titularidades
+    return (peso_rec, score_club, tit_club, score_total, j.nombre)
 
 
 def _valor_regularizado_log_lambda(
@@ -236,9 +340,25 @@ def seleccionar_xi_habitual_club(
     *,
     config: ConfigPlantelesXI | None = None,
 ) -> list[EstadisticaJugador]:
-    """Identifica el XI habitual del club equilibrando minutos/titularidades y puestos."""
+    """Identifica el XI habitual del club equilibrando planillas recientes, minutos y puestos."""
     cfg = config or ConfigPlantelesXI()
-    elegibles = [j for j in plantel_club if j.minutos >= cfg.min_minutos_titular]
+    elegibles = [
+        j
+        for j in plantel_club
+        if j.minutos >= cfg.min_minutos_titular
+        or (j.peso_titularidad_reciente is not None and j.peso_titularidad_reciente > 0.0)
+    ]
+    # Fallback para clubes recién ascendidos tras Fecha 1 (titulares reemplazados con 45–89 min)
+    if len(elegibles) < cfg.tamano_xi:
+        claves_ya = {_clave_jugador(j) for j in elegibles}
+        adicionales = [
+            j
+            for j in plantel_club
+            if _clave_jugador(j) not in claves_ya
+            and (j.titularidades >= 1 or j.minutos >= MIN_MINUTOS_TITULAR_FALLBACK)
+        ]
+        elegibles.extend(adicionales)
+
     if not elegibles:
         return []
 
@@ -454,6 +574,72 @@ def cargar_planteles_xi_json(path: Path) -> dict[str, tuple[PerfilJugadorXI, ...
     return resultado
 
 
+def _obtener_alineaciones_recientes_espn(
+    *,
+    season: int,
+    prior_season: int | None,
+    cache_dir: Path | None,
+    timeout_seconds: float,
+    ultimos_partidos_por_club: int = ULTIMOS_PARTIDOS_LINEUP_DEFAULT,
+    max_workers: int = 6,
+) -> list[AlineacionPartido]:
+    """Descarga (con caché) las alineaciones `summary` de los últimos partidos por club."""
+    if ultimos_partidos_por_club <= 0:
+        return []
+
+    stats_conn = ESPNChileConnector(cache_dir=cache_dir, timeout_seconds=timeout_seconds)
+    temporadas = [season]
+    if prior_season is not None and prior_season != season:
+        temporadas.insert(0, prior_season)
+
+    partidos_todos = []
+    for temp in temporadas:
+        try:
+            # Usar caché en temporadas cerradas y en la actual si ya fue descargada
+            partidos_todos.extend(
+                stats_conn.fetch_season_records(temp, usar_cache=True, solo_finalizados=True)
+            )
+        except Exception as exc:
+            logger.debug("No se pudieron cargar partidos ESPN %s para lineups: %s", temp, exc)
+
+    if not partidos_todos:
+        return []
+
+    partidos_todos.sort(key=lambda r: (r.fecha_utc, r.match_id))
+    # Seleccionar los últimos `ultimos_partidos_por_club` partidos de cada club
+    eventos_por_club: dict[str, list[tuple[datetime, str]]] = defaultdict(list)
+    for reg in partidos_todos:
+        ev_id = reg.match_id.rsplit("-", 1)[-1]
+        eventos_por_club[reg.home_team].append((reg.fecha_utc, ev_id))
+        eventos_por_club[reg.away_team].append((reg.fecha_utc, ev_id))
+
+    ids_con_fecha: dict[str, datetime] = {}
+    for lista in eventos_por_club.values():
+        for dt, ev_id in lista[-ultimos_partidos_por_club:]:
+            ids_con_fecha[ev_id] = dt
+
+    if not ids_con_fecha:
+        return []
+
+    def _fetch_one(ev_id: str) -> tuple[str, AlineacionPartido | None]:
+        try:
+            return ev_id, stats_conn.fetch_lineup(ev_id, usar_cache=True)
+        except Exception as exc:
+            logger.debug("Sin lineup summary para event_id=%s: %s", ev_id, exc)
+            return ev_id, None
+
+    resultados: list[tuple[datetime, str, AlineacionPartido]] = []
+    with ThreadPoolExecutor(max_workers=max(1, max_workers)) as executor:
+        futuros = [executor.submit(_fetch_one, ev_id) for ev_id in ids_con_fecha]
+        for fut in as_completed(futuros):
+            ev_id, al = fut.result()
+            if al is not None and (al.home_confirmada or al.away_confirmada):
+                resultados.append((ids_con_fecha[ev_id], ev_id, al))
+
+    resultados.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in resultados]
+
+
 def construir_planteles_desde_espn(
     *,
     season: int,
@@ -462,10 +648,11 @@ def construir_planteles_desde_espn(
     usar_cache_actual: bool = False,
     usar_cache_previa: bool = True,
     enriquecer_core: bool = True,
+    ultimos_partidos_lineup: int = ULTIMOS_PARTIDOS_LINEUP_DEFAULT,
     timeout_seconds: float = 20.0,
     config: ConfigPlantelesXI | None = None,
 ) -> tuple[dict[str, tuple[PerfilJugadorXI, ...]], dict[str, Any]]:
-    """Descarga planteles ESPN (vigente + previa opcional) y construye `PerfilJugadorXI`."""
+    """Descarga planteles ESPN (vigente + previa + lineups recientes) y arma `PerfilJugadorXI`."""
     player_conn = ESPNPlayerStatsConnector(
         cache_dir=cache_dir,
         timeout_seconds=timeout_seconds,
@@ -485,6 +672,16 @@ def construir_planteles_desde_espn(
         )
 
     consolidados = consolidar_planteles_temporada(actuales, previos=previos)
+    alineaciones_recientes = _obtener_alineaciones_recientes_espn(
+        season=season,
+        prior_season=prior_season,
+        cache_dir=cache_dir,
+        timeout_seconds=timeout_seconds,
+        ultimos_partidos_por_club=ultimos_partidos_lineup,
+    )
+    if alineaciones_recientes:
+        consolidados = aplicar_alineaciones_recientes(consolidados, alineaciones_recientes)
+
     planteles = construir_perfiles_planteles(consolidados, config=config)
     metadata = {
         "season": int(season),
@@ -494,6 +691,7 @@ def construir_planteles_desde_espn(
         "n_titulares_habituales": sum(
             sum(1 for p in v if p.es_titular_habitual) for v in planteles.values()
         ),
+        "n_lineups_recientes": len(alineaciones_recientes),
         "enriquecido_core": bool(enriquecer_core),
         "fuente": "espn_chi1",
     }

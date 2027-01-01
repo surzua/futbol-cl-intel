@@ -13,13 +13,18 @@ Soporta ambos horizontes discretos:
 """
 
 import math
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from ingesta.catalogo import buscar_equipo
 from noticias.deduplicador import jugadores_coinciden
 from noticias.schemas import CategoriaEvento, NewsEvent
+
+if TYPE_CHECKING:
+    from ingesta.stats import RegistroPartido
 
 _CATEGORIAS_AUSENCIA_JUGADOR: frozenset[CategoriaEvento] = frozenset(
     {
@@ -36,8 +41,9 @@ VENTANA_AUSENCIA_HORAS_DEFAULT: dict[CategoriaEvento, float] = {
     CategoriaEvento.BAJA_FISICA: 240.0,  # 10 días
 }
 
-_DELTA_REEMPLAZO_REAL_MIN: float = -0.12
-_DELTA_REEMPLAZO_REAL_MAX: float = 0.20
+_DELTA_REEMPLAZO_REAL_MIN: float = -0.04
+_DELTA_REEMPLAZO_REAL_MAX: float = 0.18
+_MIN_MINUTOS_REEMPLAZO_MEJORA: float = 270.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,9 +196,15 @@ def _jugador_en_planilla(
     return any(jugadores_coinciden(perfil.jugador, nombre_xi) for nombre_xi in planilla_nombres)
 
 
-def _acotar_valor_reemplazo(valor_titular: float, valor_reemplazo: float) -> float:
+def _acotar_valor_reemplazo(
+    valor_titular: float,
+    valor_reemplazo: float,
+    *,
+    permitir_mejora: bool = True,
+) -> float:
     delta = valor_titular - valor_reemplazo
-    delta_acotado = min(max(delta, _DELTA_REEMPLAZO_REAL_MIN), _DELTA_REEMPLAZO_REAL_MAX)
+    piso = _DELTA_REEMPLAZO_REAL_MIN if permitir_mejora else 0.0
+    delta_acotado = min(max(delta, piso), _DELTA_REEMPLAZO_REAL_MAX)
     return max(0.0, valor_titular - delta_acotado)
 
 
@@ -210,11 +222,155 @@ def _emparejar_reemplazo_real(
     return suplentes_disponibles.pop(0)
 
 
+@dataclass(frozen=True, slots=True)
+class SuspensionDeterminista:
+    """Suspensión automática deducida de tarjetas oficiales (roja o 5ª/8ª/11ª amarilla)."""
+
+    equipo: str
+    jugador: str
+    motivo: str
+    fecha_partido_utc: datetime
+    athlete_id: str | None = None
+    p_ausencia: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not self.equipo.strip() or not self.jugador.strip():
+            raise ValueError("equipo y jugador deben ser cadenas no vacías.")
+        if self.fecha_partido_utc.tzinfo is None or self.fecha_partido_utc.utcoffset() is None:
+            raise ValueError("fecha_partido_utc debe incluir zona horaria (UTC estricto).")
+        if not math.isfinite(self.p_ausencia) or not (0.0 <= self.p_ausencia <= 1.0):
+            raise ValueError(f"p_ausencia debe estar en [0, 1]; recibido {self.p_ausencia}.")
+
+
+def calcular_suspensiones_deterministas(
+    partidos_historico: Sequence["RegistroPartido"],
+    *,
+    equipo: str,
+    season: int,
+    cutoff_ts: datetime,
+    primera_sancion_amarillas: int = 5,
+    paso_sancion_amarillas: int = 3,
+    strict_cutoff: bool = True,
+) -> list[SuspensionDeterminista]:
+    """Deduce suspensiones vigentes para la próxima fecha del club sin sesgo mediático.
+
+    Reglas del Reglamento ANFP de Primera División de Chile (anti-*leakage* estricto):
+        - Solo considera partidos disputados del club en `season` con `fecha_utc <= cutoff_ts`.
+        - Tarjeta roja en el último partido disputado por el club -> suspendido (`p_ausencia=1.0`).
+        - Acumulación de tarjetas amarillas al cruzar el umbral `5, 8, 11, ...` exactamente en el
+          último partido disputado por el club -> suspendido (`p_ausencia=1.0`).
+    """
+    if cutoff_ts.tzinfo is None or cutoff_ts.utcoffset() is None:
+        raise ValueError("cutoff_ts debe incluir zona horaria (UTC estricto).")
+    cutoff_utc = cutoff_ts.astimezone(UTC)
+    equipo_canon = _canonicalizar_equipo(equipo)
+
+    partidos_club: list[RegistroPartido] = []
+    for p in partidos_historico:
+        if p.season != season:
+            continue
+        if (
+            _canonicalizar_equipo(p.home_team) != equipo_canon
+            and _canonicalizar_equipo(p.away_team) != equipo_canon
+        ):
+            continue
+        if p.fecha_utc > cutoff_utc:
+            if strict_cutoff:
+                raise ValueError(
+                    "Partido posterior a cutoff_ts al calcular suspensiones deterministas "
+                    f"(data leakage): {p.fecha_utc.isoformat()} > {cutoff_utc.isoformat()}."
+                )
+            continue
+        partidos_club.append(p)
+
+    if not partidos_club:
+        return []
+
+    partidos_club.sort(key=lambda r: (r.fecha_utc, r.match_id))
+    ultimo_partido = partidos_club[-1]
+    previos = partidos_club[:-1]
+
+    def _clave_jugador_disc(athlete_id: str | None, nombre: str) -> str:
+        return f"id:{athlete_id}" if athlete_id else f"n:{nombre.casefold().strip()}"
+
+    amarillas_previas: Counter[str] = Counter()
+    for p in previos:
+        vistos_en_partido: set[str] = set()
+        for ev in p.eventos_disciplinarios:
+            if _canonicalizar_equipo(ev.equipo) != equipo_canon:
+                continue
+            if ev.es_amarilla and not ev.es_roja:
+                clave = _clave_jugador_disc(ev.athlete_id, ev.jugador)
+                # Dos amarillas en el mismo partido derivan en roja, no suman 2 al acumulado
+                if clave not in vistos_en_partido:
+                    amarillas_previas[clave] += 1
+                    vistos_en_partido.add(clave)
+
+    rojas_ultimo: dict[str, tuple[str, str | None]] = {}
+    amarillas_ultimo: dict[str, tuple[str, str | None]] = {}
+    for ev in ultimo_partido.eventos_disciplinarios:
+        if _canonicalizar_equipo(ev.equipo) != equipo_canon:
+            continue
+        clave = _clave_jugador_disc(ev.athlete_id, ev.jugador)
+        if ev.es_roja:
+            rojas_ultimo[clave] = (ev.jugador, ev.athlete_id)
+        elif ev.es_amarilla:
+            amarillas_ultimo[clave] = (ev.jugador, ev.athlete_id)
+
+    suspensiones: list[SuspensionDeterminista] = []
+    claves_suspendidas: set[str] = set()
+
+    for clave, (nombre, aid) in sorted(rojas_ultimo.items()):
+        claves_suspendidas.add(clave)
+        suspensiones.append(
+            SuspensionDeterminista(
+                equipo=equipo_canon,
+                jugador=nombre,
+                athlete_id=aid,
+                motivo="tarjeta_roja_fecha_previa",
+                fecha_partido_utc=ultimo_partido.fecha_utc,
+                p_ausencia=1.0,
+            )
+        )
+
+    for clave, (nombre, aid) in sorted(amarillas_ultimo.items()):
+        if clave in claves_suspendidas:
+            continue
+        total_amarillas = amarillas_previas[clave] + 1
+        cruza_umbral = total_amarillas >= primera_sancion_amarillas and (
+            (total_amarillas - primera_sancion_amarillas) % paso_sancion_amarillas == 0
+        )
+        if cruza_umbral:
+            claves_suspendidas.add(clave)
+            suspensiones.append(
+                SuspensionDeterminista(
+                    equipo=equipo_canon,
+                    jugador=nombre,
+                    athlete_id=aid,
+                    motivo=f"acumulacion_{total_amarillas}_amarillas",
+                    fecha_partido_utc=ultimo_partido.fecha_utc,
+                    p_ausencia=1.0,
+                )
+            )
+
+    return suspensiones
+
+
+def _suspension_coincide_titular(
+    titular: PerfilJugadorXI,
+    susp: SuspensionDeterminista,
+) -> bool:
+    if titular.athlete_id is not None and susp.athlete_id is not None:
+        return titular.athlete_id == susp.athlete_id
+    return jugadores_coinciden(titular.jugador, susp.jugador)
+
+
 def construir_ausencias_desde_eventos(
     *,
     equipo: str,
     plantel: Sequence[PerfilJugadorXI],
     eventos: Sequence[NewsEvent] = (),
+    suspensiones_deterministas: Sequence[SuspensionDeterminista] = (),
     cutoff_ts: datetime | None = None,
     planilla_confirmada: Sequence[str] | None = None,
     planilla_confirmada_ids: Sequence[str] | None = None,
@@ -308,8 +464,17 @@ def construir_ausencias_desde_eventos(
                     else None
                 )
                 if rep_real is not None:
-                    rep_of = _acotar_valor_reemplazo(titular.valor_of, rep_real.valor_of)
-                    rep_def = _acotar_valor_reemplazo(titular.valor_def, rep_real.valor_def)
+                    puede_mejorar = rep_real.minutos_efectivos >= _MIN_MINUTOS_REEMPLAZO_MEJORA
+                    rep_of = _acotar_valor_reemplazo(
+                        titular.valor_of,
+                        rep_real.valor_of,
+                        permitir_mejora=puede_mejorar,
+                    )
+                    rep_def = _acotar_valor_reemplazo(
+                        titular.valor_def,
+                        rep_real.valor_def,
+                        permitir_mejora=puede_mejorar,
+                    )
                 else:
                     rep_of = titular.reemplazo_valor_of
                     rep_def = titular.reemplazo_valor_def
@@ -334,6 +499,7 @@ def construir_ausencias_desde_eventos(
         return ausencias, cubiertos
 
     # Modo T-24h: probabilidad fraccionaria desde el evento más reciente por titular
+    # + suspensiones deterministas oficiales (rojas / acumulación amarillas) sin sesgo mediático.
     ultimo_evento_por_titular: dict[str, NewsEvent] = {}
     cubiertos_24h: list[NewsEvent] = []
     for ev in eventos_validos:
@@ -343,15 +509,35 @@ def construir_ausencias_desde_eventos(
                 cubiertos_24h.append(ev)
                 break
 
+    susp_por_titular: dict[str, float] = {}
+    for susp in suspensiones_deterministas:
+        if _canonicalizar_equipo(susp.equipo) != equipo_canon:
+            continue
+        if cutoff_utc is not None and susp.fecha_partido_utc > cutoff_utc:
+            if strict_cutoff:
+                raise ValueError(
+                    "Suspensión determinista posterior al cutoff_ts (data leakage): "
+                    f"{susp.fecha_partido_utc.isoformat()} > {cutoff_utc.isoformat()}."
+                )
+            continue
+        for titular in titulares:
+            if _suspension_coincide_titular(titular, susp):
+                prev_p = susp_por_titular.get(titular.jugador, 0.0)
+                susp_por_titular[titular.jugador] = max(prev_p, susp.p_ausencia)
+                break
+
     ausencias_24h: list[AusenciaXI] = []
     for titular in titulares:
         ev_tit = ultimo_evento_por_titular.get(titular.jugador)
-        if ev_tit is None or ev_tit.p_ausencia <= 0.0:
+        p_ev = ev_tit.p_ausencia if ev_tit is not None else 0.0
+        p_susp = susp_por_titular.get(titular.jugador, 0.0)
+        p_final = max(p_ev, p_susp)
+        if p_final <= 0.0:
             continue
         ausencias_24h.append(
             AusenciaXI(
                 jugador=titular.jugador,
-                p_ausencia=ev_tit.p_ausencia,
+                p_ausencia=p_final,
                 valor_titular_of=titular.valor_of,
                 valor_reemplazo_of=titular.reemplazo_valor_of,
                 valor_titular_def=titular.valor_def,

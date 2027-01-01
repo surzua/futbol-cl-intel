@@ -38,9 +38,12 @@ from modelo.dixon_coles import (
     L2_REG_LOCALES_DEFAULT,
     L2_REG_XG_DEFAULT,
     PRIOR_ASCENDIDO_DEFAULT,
+    PRIOR_GRANDE_DEFAULT,
     XI_DEFAULT,
     XI_XG_DEFAULT,
     DixonColesModel,
+    calcular_contexto_partido_causal,
+    enriquecer_partidos_con_contexto_causal,
 )
 
 _PROBS_UNIFORME: tuple[float, float, float] = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
@@ -99,10 +102,17 @@ def ejecutar_walk_forward(
     l2_reg: float = L2_REG_DEFAULT,
     l2_reg_locales: float | None = None,
     usar_factores_locales: bool = False,
+    usar_altitud_bilateral: bool = False,
+    usar_estadio_alternativo: bool = False,
+    usar_descanso: bool = False,
+    usar_incentivos_cierre: bool = False,
     peso_xg: float = 0.0,
     usar_xg_proxy_tiros: bool = False,
     prior_ascendido: float = 0.0,
+    prior_grande: float = 0.0,
+    l2_adaptativo: bool = False,
     descuento_inter_temporada: float = 1.0,
+    partidos_copas: Sequence[tuple[datetime, str]] = (),
     max_goals: int = 10,
     nombre: str = "dixon_coles",
 ) -> ResultadoWalkForward:
@@ -161,13 +171,24 @@ def ejecutar_walk_forward(
                     train_matches = [est_xg.a_partido_historico(p) for p in historico_previo]
                 else:
                     train_matches = [p.a_partido_historico() for p in historico_previo]
+                if usar_descanso or usar_incentivos_cierre:
+                    train_matches = enriquecer_partidos_con_contexto_causal(
+                        train_matches,
+                        partidos_copas=partidos_copas,
+                    )
                 modelo_actual = DixonColesModel(
                     xi=xi,
                     l2_reg=l2_reg,
                     l2_reg_locales=l2_reg_locales,
                     usar_factores_locales=usar_factores_locales,
+                    usar_altitud_bilateral=usar_altitud_bilateral,
+                    usar_estadio_alternativo=usar_estadio_alternativo,
+                    usar_descanso=usar_descanso,
+                    usar_incentivos_cierre=usar_incentivos_cierre,
                     peso_xg=peso_xg,
                     prior_ascendido=prior_ascendido,
+                    prior_grande=prior_grande,
+                    l2_adaptativo=l2_adaptativo,
                     descuento_inter_temporada=descuento_inter_temporada,
                 ).fit(
                     train_matches,
@@ -180,12 +201,35 @@ def ejecutar_walk_forward(
                     n_entrenamiento_inicial = len(historico_previo)
 
             assert modelo_actual is not None
+            hist_partidos_ctx = (
+                [h.a_partido_historico() for h in historico_previo]
+                if (usar_descanso or usar_incentivos_cierre)
+                else ()
+            )
             for p in lote_dia:
+                cong_h = 0.0
+                cong_a = 0.0
+                dif_inc = 0.0
+                if usar_descanso or usar_incentivos_cierre:
+                    ctx_p = calcular_contexto_partido_causal(
+                        hist_partidos_ctx,
+                        home_team=p.home_team,
+                        away_team=p.away_team,
+                        fecha_partido=p.fecha_utc,
+                        season=p.season,
+                        partidos_copas=partidos_copas,
+                    )
+                    cong_h = ctx_p.congestion_h
+                    cong_a = ctx_p.congestion_a
+                    dif_inc = ctx_p.diferencial_incentivos
                 pred_rates = modelo_actual.predict_rates(
                     p.home_team,
                     p.away_team,
                     estadio=p.estadio,
                     fecha=p.fecha_utc,
+                    congestion_h=cong_h,
+                    congestion_a=cong_a,
+                    diferencial_incentivos=dif_inc,
                     fallback_promedio=True,
                 )
                 dist = modelo_actual.predict_poisson(
@@ -194,6 +238,9 @@ def ejecutar_walk_forward(
                     max_goals=max_goals,
                     estadio=p.estadio,
                     fecha=p.fecha_utc,
+                    congestion_h=cong_h,
+                    congestion_a=cong_a,
+                    diferencial_incentivos=dif_inc,
                     fallback_promedio=True,
                 )
                 p_mkt_pow = (
@@ -380,6 +427,10 @@ def ejecutar_ablacion_xg(
     pesos_xg: Sequence[float] = (0.0, 0.25, 0.50, 0.75, 1.0),
     usar_xg_proxy_tiros: bool = True,
     usar_factores_locales: bool = True,
+    usar_altitud_bilateral: bool = True,
+    usar_estadio_alternativo: bool = True,
+    usar_descanso: bool = True,
+    usar_incentivos_cierre: bool = True,
     min_partidos_entrenamiento: int = 240,
     fecha_inicio_eval: date | datetime | None = None,
     reentrenar_cada_dias: int = 7,
@@ -387,7 +438,10 @@ def ejecutar_ablacion_xg(
     l2_reg: float = L2_REG_XG_DEFAULT,
     l2_reg_locales: float = L2_REG_LOCALES_DEFAULT,
     prior_ascendido: float = PRIOR_ASCENDIDO_DEFAULT,
+    prior_grande: float = PRIOR_GRANDE_DEFAULT,
+    l2_adaptativo: bool = True,
     descuento_inter_temporada: float = DESCUENTO_INTER_TEMPORADA_DEFAULT,
+    partidos_copas: Sequence[tuple[datetime, str]] = (),
 ) -> dict[str, ResultadoWalkForward]:
     """Evalúa en *walk-forward* reemplazar o combinar goles con xG/xGA en `DixonColesModel`."""
     if not pesos_xg:
@@ -405,10 +459,17 @@ def ejecutar_ablacion_xg(
             l2_reg=l2_reg,
             l2_reg_locales=l2_reg_locales,
             usar_factores_locales=usar_factores_locales,
+            usar_altitud_bilateral=usar_altitud_bilateral,
+            usar_estadio_alternativo=usar_estadio_alternativo,
+            usar_descanso=usar_descanso,
+            usar_incentivos_cierre=usar_incentivos_cierre,
             peso_xg=w,
             usar_xg_proxy_tiros=usar_xg_proxy_tiros,
             prior_ascendido=prior_ascendido,
+            prior_grande=prior_grande,
+            l2_adaptativo=l2_adaptativo,
             descuento_inter_temporada=descuento_inter_temporada,
+            partidos_copas=partidos_copas,
             nombre=etiqueta,
         )
         resultados[etiqueta] = res
@@ -542,6 +603,20 @@ def _cli() -> None:
         help="Prior log-rate para equipos recién ascendidos (default: 0.0 base, -0.15 --eval-xg).",
     )
     parser.add_argument(
+        "--prior-grande",
+        type=float,
+        default=None,
+        help=(
+            "Prior estructural para clubes grandes "
+            f"(default: 0.0 base, {PRIOR_GRANDE_DEFAULT} --eval-xg)."
+        ),
+    )
+    parser.add_argument(
+        "--con-copas",
+        action="store_true",
+        help="Incluye fechas de Libertadores/Sudamericana/Copa Chile en congestión de descanso.",
+    )
+    parser.add_argument(
         "--descuento-inter-temporada",
         type=float,
         default=None,
@@ -595,23 +670,38 @@ def _cli() -> None:
         xi_eff = XI_XG_DEFAULT if args.xi is None else args.xi
         l2_eff = L2_REG_XG_DEFAULT if args.l2 is None else args.l2
         prom_eff = PRIOR_ASCENDIDO_DEFAULT if args.prior_ascendido is None else args.prior_ascendido
+        grande_eff = PRIOR_GRANDE_DEFAULT if args.prior_grande is None else args.prior_grande
         disc_eff = (
             DESCUENTO_INTER_TEMPORADA_DEFAULT
             if args.descuento_inter_temporada is None
             else args.descuento_inter_temporada
         )
+        partidos_copas: list[tuple[datetime, str]] = []
+        if args.con_copas and args.csv is None:
+            partidos_copas = ESPNChileConnector(cache_dir=args.cache_dir).fetch_cup_match_dates(
+                args.seasons
+            )
+            print(f"Partidos de copas internacionales/Copa Chile cargados: {len(partidos_copas)}")
+
         ablacion_xg = ejecutar_ablacion_xg(
             partidos,
             pesos_xg=args.pesos_xg,
             usar_xg_proxy_tiros=True,
             usar_factores_locales=True,
+            usar_altitud_bilateral=True,
+            usar_estadio_alternativo=True,
+            usar_descanso=True,
+            usar_incentivos_cierre=True,
             min_partidos_entrenamiento=args.min_train,
             reentrenar_cada_dias=args.retrain_days,
             xi=xi_eff,
             l2_reg=l2_eff,
             l2_reg_locales=args.l2_locales,
             prior_ascendido=prom_eff,
+            prior_grande=grande_eff,
+            l2_adaptativo=True,
             descuento_inter_temporada=disc_eff,
+            partidos_copas=partidos_copas,
         )
         print(formatear_reporte_walk_forward(list(ablacion_xg.values())))
         mejor = min(ablacion_xg.values(), key=lambda r: r.metricas_modelo.log_loss)

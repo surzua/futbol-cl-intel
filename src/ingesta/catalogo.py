@@ -819,6 +819,20 @@ def obtener_factores_partido(
     return None
 
 
+def es_estadio_alternativo(home_team: str, estadio: str | None) -> bool:
+    """True si el partido se juega en un recinto mapeado distinto al habitual del local."""
+    if not estadio:
+        return False
+    club = buscar_equipo(home_team)
+    if club is None:
+        return False
+    est_partido = buscar_estadio(estadio)
+    est_club = buscar_estadio(club.estadio)
+    if est_partido is None or est_club is None:
+        return False
+    return est_partido.stadium_id != est_club.stadium_id
+
+
 def listar_clubes() -> tuple[ClubInfo, ...]:
     """Retorna todos los clubes registrados en el catálogo."""
     return _CLUBES_BASE
