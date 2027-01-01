@@ -1,6 +1,6 @@
-# 📡 Radar de Inteligencia Deportiva — Primera División Chile (2027-01-01 18:01 UTC)
+# 📡 Radar de Inteligencia Deportiva — Primera División Chile (2027-01-01 19:01 UTC)
 
-> **Ventana de noticias:** últimas 168h · **Partidos con snapshot:** 0 · **Confirmados (`c_e = 1`):** 1 · **Rumores (`c_e = 0`):** 5
+> **Ventana de noticias:** últimas 168h · **Partidos con snapshot:** 0 · **Confirmados (`c_e = 1`):** 1 · **Rumores (`c_e = 0`):** 6
 
 ## ⚽ Partidos de la fecha (Base Dixon-Coles vs. Ajustado)
 
@@ -14,7 +14,8 @@ _No hay partidos con snapshots congelados (`T-24h` / `T-45m`) en la ventana actu
 
 ### Audax Italiano
 - **Confirmados (`c_e = 1`):** ninguno.
-- **Rumores / 1 fuente (`c_e = 0`, excluidos del modelo · 2):**
+- **Rumores / 1 fuente (`c_e = 0`, excluidos del modelo · 3):**
+  - **[Suspensión]** **Damián Pizarro** — Delantero Damián Pizarro fue detenido tras grave accidente vehicular y será formalizado, lo que implica su ausencia segura para el próximo partido de Audax Italiano. (`p_aus=1.00`) — *Fuentes: RedGol* (`2027-01-01 19:00 UTC`)
   - **[Duda física]** **Damián Pizarro** — Damián Pizarro, delantero de Audax Italiano, estuvo involucrado en un accidente vehicular que dejó tres lesionados; su estado físico para el próximo partido es incierto. (`p_aus=0.50`) — *Fuentes: RedGol* (`2027-01-01 17:00 UTC`)
   - **[Cambio de DT]** Audax Italiano oficializó a Ezequiel Medrán como su nuevo entrenador para 2027. — *Fuentes: RedGol* (`2026-12-30 14:05 UTC`)
 
@@ -39,14 +40,15 @@ _No hay partidos con snapshots congelados (`T-24h` / `T-45m`) en la ventana actu
 
 | Segmento | Eventos totales | Confirmados (`c_e = 1`) | Rumores (`c_e = 0`) |
 | --- | ---: | ---: | ---: |
-| **3 Grandes** (Colo-Colo, U. de Chile, U. Católica) | 1 (17%) | 1 (100%) | 0 |
-| **Resto de la liga** (13 clubes) | 5 (83%) | 0 (0%) | 5 |
-| **Total** | **6** | **1** | **5** |
+| **3 Grandes** (Colo-Colo, U. de Chile, U. Católica) | 1 (14%) | 1 (100%) | 0 |
+| **Resto de la liga** (13 clubes) | 6 (86%) | 0 (0%) | 6 |
+| **Total** | **7** | **1** | **6** |
 
 ### Distribución por categoría
 
 | Categoría | Total | Confirmados (`c_e = 1`) | Rumores (`c_e = 0`) |
 | --- | ---: | ---: | ---: |
+| Suspensión | 1 | 0 | 1 |
 | Duda física | 1 | 0 | 1 |
 | Cambio de DT | 4 | 0 | 4 |
 | Conflicto institucional | 1 | 1 | 0 |
@@ -56,7 +58,7 @@ _No hay partidos con snapshots congelados (`T-24h` / `T-45m`) en la ventana actu
 | Club | Segmento | Total | Confirmados (`c_e = 1`) | Rumores (`c_e = 0`) |
 | --- | --- | ---: | ---: | ---: |
 | Colo-Colo | Grande | 1 | 1 | 0 |
-| Audax Italiano | Resto | 2 | 0 | 2 |
+| Audax Italiano | Resto | 3 | 0 | 3 |
 | Cobresal | Resto | 1 | 0 | 1 |
 | Deportes La Serena | Resto | 1 | 0 | 1 |
 | Ñublense | Resto | 1 | 0 | 1 |
