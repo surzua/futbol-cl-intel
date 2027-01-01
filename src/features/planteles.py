@@ -580,6 +580,8 @@ def _obtener_alineaciones_recientes_espn(
     prior_season: int | None,
     cache_dir: Path | None,
     timeout_seconds: float,
+    usar_cache_actual: bool = False,
+    usar_cache_previa: bool = True,
     ultimos_partidos_por_club: int = ULTIMOS_PARTIDOS_LINEUP_DEFAULT,
     max_workers: int = 6,
 ) -> list[AlineacionPartido]:
@@ -587,17 +589,25 @@ def _obtener_alineaciones_recientes_espn(
     if ultimos_partidos_por_club <= 0:
         return []
 
-    stats_conn = ESPNChileConnector(cache_dir=cache_dir, timeout_seconds=timeout_seconds)
-    temporadas = [season]
+    stats_conn = ESPNChileConnector(
+        cache_dir=cache_dir,
+        timeout_seconds=timeout_seconds,
+        refrescar_cache_incompleto=not usar_cache_actual,
+    )
+    consultas: list[tuple[int, bool]] = []
     if prior_season is not None and prior_season != season:
-        temporadas.insert(0, prior_season)
+        consultas.append((prior_season, usar_cache_previa))
+    consultas.append((season, usar_cache_actual))
 
     partidos_todos = []
-    for temp in temporadas:
+    for temp, usar_cache_temp in consultas:
         try:
-            # Usar caché en temporadas cerradas y en la actual si ya fue descargada
             partidos_todos.extend(
-                stats_conn.fetch_season_records(temp, usar_cache=True, solo_finalizados=True)
+                stats_conn.fetch_season_records(
+                    temp,
+                    usar_cache=usar_cache_temp,
+                    solo_finalizados=True,
+                )
             )
         except Exception as exc:
             logger.debug("No se pudieron cargar partidos ESPN %s para lineups: %s", temp, exc)
@@ -677,6 +687,8 @@ def construir_planteles_desde_espn(
         prior_season=prior_season,
         cache_dir=cache_dir,
         timeout_seconds=timeout_seconds,
+        usar_cache_actual=usar_cache_actual,
+        usar_cache_previa=usar_cache_previa,
         ultimos_partidos_por_club=ultimos_partidos_lineup,
     )
     if alineaciones_recientes:

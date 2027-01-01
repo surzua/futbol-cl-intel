@@ -532,3 +532,53 @@ class TestRunnerShadowModeIntegracion:
         assert preds[1].fuente_cuotas == "the_odds_api"
         assert preds[1].n_bookmakers_cuotas == 4
         assert "Cuotas 1X2 capturadas    : 1" in formatear_reporte_runner(rep_45)
+
+    def test_temperatura_y_cache_copas_separa_pasadas_y_actual(self, tmp_path: Path) -> None:
+        kickoff = datetime(2026, 5, 10, 20, 0, tzinfo=UTC)
+        historico = _partidos_historicos_sinteticos(kickoff - timedelta(days=2))
+        fx = PartidoProgramado(
+            match_id="ESPN-CHI1-2026-6601",
+            event_id="6601",
+            season=2026,
+            kickoff_ts=kickoff,
+            home_team="Colo-Colo",
+            away_team="Cobresal",
+        )
+
+        class _ConnectorConCopas(FakeShadowConnector):
+            def __init__(self) -> None:
+                super().__init__(historico=historico, fixtures=[fx])
+                self.llamadas_copas: list[tuple[tuple[int, ...], bool]] = []
+
+            def fetch_cup_match_dates(
+                self,
+                seasons: Sequence[int],
+                *,
+                usar_cache: bool = True,
+            ) -> list[tuple[datetime, str]]:
+                self.llamadas_copas.append((tuple(seasons), usar_cache))
+                return [(kickoff - timedelta(days=3), "Colo-Colo")]
+
+        conn = _ConnectorConCopas()
+        store = TemporalFeatureStore(tmp_path / "snapshots")
+        preds_path = tmp_path / "preds.jsonl"
+
+        rep = ejecutar_ciclo_shadow(
+            connector=conn,
+            store=store,
+            ahora_utc=kickoff - timedelta(hours=20),
+            predictions_path=preds_path,
+            temporadas_entrenamiento=[2025, 2026],
+            incluir_copas_descanso=True,
+            temperatura=0.90,
+            usar_cache_pasadas=True,
+            usar_cache_actual=False,
+        )
+        assert rep.congelados == 1
+        # Temporada pasada (2025) usa caché=True; temporada en curso (2026) refresca caché=False
+        assert conn.llamadas_copas == [((2025,), True), ((2026,), False)]
+        preds = cargar_predicciones_shadow(preds_path)
+        assert len(preds) == 1
+        assert preds[0].temperatura_calibracion == 0.90
+        # Con T < 1.0 la probabilidad máxima aumenta respecto a probs_base_1x2 (sin eventos)
+        assert max(preds[0].probs_adj_1x2) > max(preds[0].probs_base_1x2)

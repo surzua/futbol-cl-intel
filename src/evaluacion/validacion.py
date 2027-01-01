@@ -617,6 +617,11 @@ def _cli() -> None:
         help="Incluye fechas de Libertadores/Sudamericana/Copa Chile en congestión de descanso.",
     )
     parser.add_argument(
+        "--calibrar-temperatura",
+        action="store_true",
+        help="Evalúa temperature scaling walk-forward OOS sobre el mejor modelo del reporte.",
+    )
+    parser.add_argument(
         "--descuento-inter-temporada",
         type=float,
         default=None,
@@ -710,6 +715,28 @@ def _cli() -> None:
             print(
                 f"  {season}: N={met.n_partidos:3d} | Log-Loss={met.log_loss:.4f} | "
                 f"Brier={met.brier_score:.4f} | RPS={met.rps:.4f} | Acc={met.accuracy:.3f}"
+            )
+        if args.calibrar_temperatura and len(mejor.predicciones) > 240:
+            from evaluacion.calibracion import calibrar_temperatura_walk_forward
+
+            probs_wf = [p.probs_modelo for p in mejor.predicciones]
+            outs_wf = [int(p.outcome) for p in mejor.predicciones]
+            met_antes, met_desp, temps = calibrar_temperatura_walk_forward(
+                probs_wf,
+                outs_wf,
+                min_entrenamiento=240,
+                paso_recalibracion=30,
+            )
+            t_media = sum(temps) / len(temps)
+            print(
+                f"\nCalibración por temperatura walk-forward OOS (N={met_antes.n_partidos}):\n"
+                f"  Sin escalar : LL={met_antes.log_loss:.4f} | "
+                f"Brier={met_antes.brier_score:.4f} | "
+                f"RPS={met_antes.rps:.4f} | ECE={met_antes.ece:.4f}\n"
+                f"  Con T       : LL={met_desp.log_loss:.4f} | "
+                f"Brier={met_desp.brier_score:.4f} | "
+                f"RPS={met_desp.rps:.4f} | ECE={met_desp.ece:.4f} "
+                f"(T_media={t_media:.3f}, T_ult={temps[-1]:.3f})"
             )
         return
 

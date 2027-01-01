@@ -20,7 +20,7 @@ benchmark:
 	uv run python -m evaluacion.validacion --seasons 2022 2023 2024 2025 2026 --min-train 240 --retrain-days 7
 
 benchmark-xg:
-	uv run python -m evaluacion.validacion --seasons 2022 2023 2024 2025 2026 --min-train 240 --retrain-days 7 --eval-xg
+	uv run python -m evaluacion.validacion --seasons 2022 2023 2024 2025 2026 --min-train 240 --retrain-days 7 --eval-xg --calibrar-temperatura
 
 build-squads:
 	uv run python -m features.planteles --stdout

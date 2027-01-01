@@ -284,3 +284,40 @@ class TestConstruccionYRenderRadar:
         assert out_html.is_file()
         assert (archive_dir / "radar_2027-01-05.md").is_file()
         assert "Denuncia laboral confirmada" in out_md.read_text(encoding="utf-8")
+
+    def test_muestra_suspensiones_deterministas_espn_en_md_y_html(self) -> None:
+        ahora = datetime(2027, 3, 14, 18, 0, tzinfo=UTC)
+        kickoff = ahora + timedelta(hours=20)
+        pred = RegistroPrediccionShadow(
+            match_id="ESPN-CHI1-2027-9100",
+            event_id="9100",
+            season=2027,
+            home_team="Cobresal",
+            away_team="Audax Italiano",
+            horizonte=HorizonteSnapshot.T_24H,
+            cutoff_ts=ahora - timedelta(minutes=10),
+            kickoff_ts=kickoff,
+            lambda_h_base=1.50,
+            lambda_a_base=1.10,
+            rho=0.0,
+            lambda_h_adj=1.42,
+            lambda_a_adj=1.10,
+            probs_base_1x2=(0.48, 0.26, 0.26),
+            probs_adj_1x2=(0.45, 0.27, 0.28),
+            marcador_probable_base=(1, 1),
+            marcador_probable_adj=(1, 1),
+            suspensiones_home=["José Tiznado (tarjeta roja fecha previa)"],
+            suspensiones_away=["Cesar Pinares (acumulacion 5 amarillas)"],
+        )
+        boletin = construir_boletin_radar(
+            eventos=[],
+            predicciones=[pred],
+            ahora_utc=ahora,
+        )
+        md = renderizar_radar_markdown(boletin)
+        html_doc = renderizar_radar_html(boletin)
+        assert "Suspensiones automáticas ESPN" in md
+        assert "José Tiznado (tarjeta roja fecha previa)" in md
+        assert "Cesar Pinares (acumulacion 5 amarillas)" in md
+        assert "Disciplina ESPN" in html_doc
+        assert "José Tiznado (tarjeta roja fecha previa)" in html_doc

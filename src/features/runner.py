@@ -30,7 +30,11 @@ from pathlib import Path
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
-from features.delta_xi import PerfilJugadorXI, calcular_suspensiones_deterministas
+from features.delta_xi import (
+    PerfilJugadorXI,
+    SuspensionDeterminista,
+    calcular_suspensiones_deterministas,
+)
 from features.planteles import DEFAULT_SQUADS_PATH, cargar_planteles_xi_json
 from features.schemas import HorizonteSnapshot
 from features.shadow_mode import ResultadoShadowSnapshot, generar_y_congelar_snapshot
@@ -204,6 +208,9 @@ class RegistroPrediccionShadow(BaseModel):
     planilla_away: list[str] | None = None
     planilla_home_ids: list[str] | None = None
     planilla_away_ids: list[str] | None = None
+    suspensiones_home: list[str] = Field(default_factory=list)
+    suspensiones_away: list[str] = Field(default_factory=list)
+    temperatura_calibracion: float = Field(default=1.0, gt=0.0)
     cuotas_1x2: tuple[float, float, float] | None = None
     fuente_cuotas: str | None = None
     n_bookmakers_cuotas: int = 0
@@ -377,12 +384,34 @@ def obtener_historico_entrenamiento(
     return sorted(acumulados.values(), key=lambda r: (r.fecha_utc, r.match_id))
 
 
+def _formatear_suspension_det(susp: SuspensionDeterminista) -> str:
+    motivo = susp.motivo.replace("_", " ")
+    return f"{susp.jugador} ({motivo})"
+
+
+def _aplicar_temperatura_probs(
+    probs: tuple[float, float, float],
+    temperatura: float,
+) -> tuple[float, float, float]:
+    if abs(temperatura - 1.0) <= 1e-12:
+        return probs
+    eps = 1e-12
+    logs = [math.log(max(min(p, 1.0), eps)) / temperatura for p in probs]
+    m = max(logs)
+    exps = [math.exp(v - m) for v in logs]
+    s = sum(exps)
+    return (exps[0] / s, exps[1] / s, exps[2] / s)
+
+
 def _construir_registro_prediccion(
     *,
     fixture: PartidoProgramado,
     resultado: ResultadoShadowSnapshot,
     alineacion: AlineacionPartido | None,
     cuota: CuotaPartido1X2 | None,
+    suspensiones_h: Sequence[SuspensionDeterminista] = (),
+    suspensiones_a: Sequence[SuspensionDeterminista] = (),
+    temperatura: float = 1.0,
     n_partidos_entrenamiento: int,
     snapshots_dir: Path,
 ) -> RegistroPrediccionShadow:
@@ -426,7 +455,10 @@ def _construir_registro_prediccion(
         lambda_h_adj=resultado.tasas_ajustadas.lambda_h_adj,
         lambda_a_adj=resultado.tasas_ajustadas.lambda_a_adj,
         probs_base_1x2=resultado.prediccion_base.probs_1x2,
-        probs_adj_1x2=resultado.prediccion_ajustada.probs_1x2,
+        probs_adj_1x2=_aplicar_temperatura_probs(
+            resultado.prediccion_ajustada.probs_1x2,
+            temperatura,
+        ),
         marcador_probable_base=resultado.prediccion_base.marcador_mas_probable,
         marcador_probable_adj=resultado.prediccion_ajustada.marcador_mas_probable,
         delta_xi_h_of=snap.delta_xi_h_of,
@@ -445,6 +477,9 @@ def _construir_registro_prediccion(
         planilla_away=plan_a,
         planilla_home_ids=plan_h_ids,
         planilla_away_ids=plan_a_ids,
+        suspensiones_home=[_formatear_suspension_det(s) for s in suspensiones_h],
+        suspensiones_away=[_formatear_suspension_det(s) for s in suspensiones_a],
+        temperatura_calibracion=temperatura,
         cuotas_1x2=cuotas_1x2,
         fuente_cuotas=cuota.fuente if cuota is not None else None,
         n_bookmakers_cuotas=cuota.n_bookmakers if cuota is not None else 0,
@@ -488,6 +523,7 @@ def ejecutar_ciclo_shadow(
     tau: float = TAU_DEFAULT,
     kappa: float = KAPPA_DEFAULT,
     gamma: float = GAMMA_DEFAULT,
+    temperatura: float = 1.0,
     min_partidos_entrenamiento: int = MIN_PARTIDOS_ENTRENAMIENTO_DEFAULT,
     usar_cache_pasadas: bool = True,
     usar_cache_actual: bool = False,
@@ -496,6 +532,8 @@ def ejecutar_ciclo_shadow(
     dry_run: bool = False,
 ) -> ReporteShadowRunner:
     """Ejecuta un ciclo idempotente del orquestador *shadow mode* (`T-24h` / `T-45m`)."""
+    if not math.isfinite(temperatura) or temperatura <= 0.0:
+        raise ValueError(f"temperatura debe ser finita y > 0; recibido {temperatura}.")
     ref_utc = (ahora_utc or datetime.now(UTC)).astimezone(UTC)
     ventanas_eff = ventanas or VentanasShadow()
     temps_train = (
@@ -598,7 +636,13 @@ def ejecutar_ciclo_shadow(
             fetch_copas = getattr(connector, "fetch_cup_match_dates", None)
             if callable(fetch_copas):
                 try:
-                    raw_copas = fetch_copas(temps_train, usar_cache=usar_cache_pasadas)
+                    pasadas_c = [s for s in temps_train if int(s) < ref_utc.year]
+                    actuales_c = [s for s in temps_train if int(s) >= ref_utc.year]
+                    raw_copas: list[tuple[datetime, str]] = []
+                    if pasadas_c:
+                        raw_copas.extend(fetch_copas(pasadas_c, usar_cache=usar_cache_pasadas))
+                    if actuales_c:
+                        raw_copas.extend(fetch_copas(actuales_c, usar_cache=usar_cache_actual))
                     partidos_copas = [(dt, eq) for dt, eq in raw_copas if dt < ref_utc]
                 except Exception as exc:
                     logger.warning("Error consultando calendario de copas; omitiendo: %s", exc)
@@ -783,6 +827,9 @@ def ejecutar_ciclo_shadow(
             resultado=res_shadow,
             alineacion=alineacion,
             cuota=cuota_partido,
+            suspensiones_h=susp_h,
+            suspensiones_a=susp_a,
+            temperatura=temperatura,
             n_partidos_entrenamiento=n_partidos_train,
             snapshots_dir=store.base_dir,
         )
@@ -1059,14 +1106,20 @@ def _construir_parser_cli() -> argparse.ArgumentParser:
     parser.add_argument(
         "--incluir-copas-descanso",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Cruza Libertadores/Sudamericana/Copa Chile para descanso (default: True).",
+        default=False,
+        help="Cruza Libertadores/Sudamericana/Copa Chile para descanso (default: False).",
     )
     parser.add_argument(
         "--usar-incentivos-cierre",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Incluye diferencial causal de incentivos en las últimas 4 fechas (default: True).",
+    )
+    parser.add_argument(
+        "--temperatura",
+        type=float,
+        default=1.0,
+        help="Temperatura escalar opcional para calibración 1X2 (default: 1.0 = sin escalar).",
     )
     parser.add_argument(
         "--descuento-inter-temporada",
@@ -1165,6 +1218,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         l2_adaptativo=args.l2_adaptativo,
         descuento_inter_temporada=args.descuento_inter_temporada,
         incluir_copas_descanso=args.incluir_copas_descanso,
+        temperatura=args.temperatura,
         entrenar_siempre=args.always_train,
         dry_run=args.dry_run,
     )

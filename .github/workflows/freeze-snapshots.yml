@@ -137,7 +137,6 @@ jobs:
             --usar-altitud-bilateral \
             --usar-estadio-alternativo \
             --usar-descanso \
-            --incluir-copas-descanso \
             --usar-incentivos-cierre \
             --peso-xg 0.75 \
             --usar-xg-proxy-tiros \

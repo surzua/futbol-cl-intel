@@ -1033,6 +1033,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(f"Registros evaluados: {len(registros)} | Con cuotas de cierre: {con_cuotas}")
     print(formatear_reporte_ablacion_multimodal(ablacion))
+    if len(registros) >= 20:
+        horizonte_diag = (
+            HorizonteSnapshot.T_45M
+            if any(r.snapshot_t45m is not None for r in registros)
+            else HorizonteSnapshot.T_24H
+        )
+        validos_diag = [r for r in registros if r.snapshot_para(horizonte_diag) is not None]
+        if len(validos_diag) >= 20:
+            probs_diag = [
+                _probs_desde_snapshot(
+                    snap,
+                    alpha_xi=args.alpha_xi,
+                    tau=args.tau,
+                    kappa=KAPPA_DEFAULT,
+                    rho=r.rho,
+                    max_goals=10,
+                )
+                for r in validos_diag
+                if (snap := r.snapshot_para(horizonte_diag)) is not None
+            ]
+            outs_diag = [
+                int(resultado_desde_goles(r.home_goals, r.away_goals)) for r in validos_diag
+            ]
+            cal_t = calibrar_temperatura_1x2(probs_diag, outs_diag)
+            print(
+                f"\nDiagnóstico temperatura ({horizonte_diag.value}, N={cal_t.n_partidos}): "
+                f"T_opt={cal_t.temperatura:.3f} | LL {cal_t.log_loss_antes:.4f} -> "
+                f"{cal_t.log_loss_despues:.4f} | ECE {cal_t.ece_antes:.4f} -> "
+                f"{cal_t.ece_despues:.4f}"
+            )
     return 0
 
 

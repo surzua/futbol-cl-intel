@@ -610,6 +610,16 @@ def renderizar_radar_markdown(boletin: BoletinRadar) -> str:
                 f"`δ_XI^def = ({pred.delta_xi_h_def:+.3f}, {pred.delta_xi_a_def:+.3f})` · "
                 f"**Planillas confirmadas:** {planilla_txt}{cuotas_txt}"
             )
+            if pred.suspensiones_home or pred.suspensiones_away:
+                partes_susp: list[str] = []
+                if pred.suspensiones_home:
+                    partes_susp.append(f"{tarjeta.home_team}: {', '.join(pred.suspensiones_home)}")
+                if pred.suspensiones_away:
+                    partes_susp.append(f"{tarjeta.away_team}: {', '.join(pred.suspensiones_away)}")
+                lineas.append(
+                    f"- **Suspensiones automáticas ESPN (disciplina oficial):** "
+                    f"{' · '.join(partes_susp)}"
+                )
             lineas.append("")
             lineas.extend(_render_bloque_equipo_md(tarjeta.resumen_home))
             lineas.append("")
@@ -803,6 +813,23 @@ def renderizar_radar_html(boletin: BoletinRadar) -> str:
                     f" · Cuotas 1X2: <code>{pred.cuotas_1x2[0]:.2f} / "
                     f"{pred.cuotas_1x2[1]:.2f} / {pred.cuotas_1x2[2]:.2f}</code>{fuente_html}"
                 )
+            susp_html = ""
+            if pred.suspensiones_home or pred.suspensiones_away:
+                partes_sh: list[str] = []
+                if pred.suspensiones_home:
+                    items_h = ", ".join(html.escape(s) for s in pred.suspensiones_home)
+                    partes_sh.append(
+                        f"<strong>{html.escape(tarjeta.home_team)}:</strong> {items_h}"
+                    )
+                if pred.suspensiones_away:
+                    items_a = ", ".join(html.escape(s) for s in pred.suspensiones_away)
+                    partes_sh.append(
+                        f"<strong>{html.escape(tarjeta.away_team)}:</strong> {items_a}"
+                    )
+                susp_html = (
+                    '<p class="meta"><span class="badge conf">Disciplina ESPN</span> '
+                    f"{' · '.join(partes_sh)}</p>"
+                )
             secciones_partidos.append(
                 f'<section class="card">'
                 f"<h3>{html.escape(tarjeta.home_team)} vs. {html.escape(tarjeta.away_team)} "
@@ -816,6 +843,7 @@ def renderizar_radar_html(boletin: BoletinRadar) -> str:
                 f"{pred.delta_xi_a_of:+.3f})</code> · <code>δ_XI^def=({pred.delta_xi_h_def:+.3f}, "
                 f"{pred.delta_xi_a_def:+.3f})</code> · Planillas: {planilla_html}"
                 f"{cuotas_html}</p>"
+                f"{susp_html}"
                 f'<div class="grid-2">'
                 f"{_render_bloque_equipo_html(tarjeta.resumen_home)}"
                 f"{_render_bloque_equipo_html(tarjeta.resumen_away)}"
