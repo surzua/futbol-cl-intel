@@ -1,6 +1,6 @@
 {
-  "updated_at_utc": "2027-01-01T23:00:49.206796+00:00",
-  "total_processed": 883,
+  "updated_at_utc": "2027-01-02T00:01:05.256210+00:00",
+  "total_processed": 886,
   "total_llm_calls": 50,
   "total_eventos_extraidos": 15,
   "processed_item_ids": [
@@ -549,6 +549,7 @@
     "a18e196a7bb00e9a979c7d56",
     "a1e1bc3151e2bf418ab4c8b0",
     "a215c38944431f5925d589b5",
+    "a229fc91ad1a6a9b02eaa5ae",
     "a22ce771ac4afefddd05373a",
     "a261846f17f3d0e2a7db97cc",
     "a26ad01e4404559b2a3f3415",
@@ -742,6 +743,7 @@
     "d74cca6258ae03623244d6f9",
     "d754869794a5aed74faac94e",
     "d761818e67509fff1950458f",
+    "d83b069ad7e54334b56335d0",
     "d860a6e7702f32fde46a0642",
     "d8a56b800f1be4d0147256e7",
     "d8ec9c3ae2a2850a74faf01a",
@@ -770,6 +772,7 @@
     "df264d76d2435929baaa1e1c",
     "df48b54fe69ceeb95957df00",
     "df5b853581fe5ddfbb87c659",
+    "dfa6f8671afb5f0ee504eaaf",
     "e04c933073f773b25e50d81b",
     "e0f53406d07be3f56ae4b675",
     "e10e57750eddd924a2c351ba",
