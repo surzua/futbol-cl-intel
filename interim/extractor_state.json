@@ -1,6 +1,6 @@
 {
-  "updated_at_utc": "2027-01-02T03:01:17.548130+00:00",
-  "total_processed": 894,
+  "updated_at_utc": "2027-01-02T04:00:50.146595+00:00",
+  "total_processed": 895,
   "total_llm_calls": 50,
   "total_eventos_extraidos": 15,
   "processed_item_ids": [
@@ -132,6 +132,7 @@
     "2819a4a5ee436e5489f842d9",
     "283522105878924ec56c25a8",
     "2867eca9507a2e8edf5b37af",
+    "28baea98d7c44131817e15c1",
     "2ae6707d245cf456deb62029",
     "2b291ad2d2e7d38a5987a82b",
     "2b7c91a293bcf2fd7e6f4928",
