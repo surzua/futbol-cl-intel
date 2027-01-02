@@ -1,42 +1,42 @@
 {
-  "updated_at_utc": "2027-01-02T05:00:32.665024+00:00",
+  "updated_at_utc": "2027-01-02T06:00:31.008340+00:00",
   "umbral_alerta": 3,
   "fuentes": {
     "AS Chile Fútbol": {
       "fallos_consecutivos": 0,
       "ultimo_conteo": 26,
       "ultimo_error": null,
-      "ultima_ejecucion_utc": "2027-01-02T05:00:32.665024+00:00"
+      "ultima_ejecucion_utc": "2027-01-02T06:00:31.008340+00:00"
     },
     "AlAireLibre": {
       "fallos_consecutivos": 0,
       "ultimo_conteo": 20,
       "ultimo_error": null,
-      "ultima_ejecucion_utc": "2027-01-02T05:00:32.665024+00:00"
+      "ultima_ejecucion_utc": "2027-01-02T06:00:31.008340+00:00"
     },
     "Emol Deportes": {
       "fallos_consecutivos": 0,
       "ultimo_conteo": 100,
       "ultimo_error": null,
-      "ultima_ejecucion_utc": "2027-01-02T05:00:32.665024+00:00"
+      "ultima_ejecucion_utc": "2027-01-02T06:00:31.008340+00:00"
     },
     "En Cancha": {
       "fallos_consecutivos": 0,
       "ultimo_conteo": 100,
       "ultimo_error": null,
-      "ultima_ejecucion_utc": "2027-01-02T05:00:32.665024+00:00"
+      "ultima_ejecucion_utc": "2027-01-02T06:00:31.008340+00:00"
     },
     "La Tercera El Deportivo": {
       "fallos_consecutivos": 0,
       "ultimo_conteo": 41,
       "ultimo_error": null,
-      "ultima_ejecucion_utc": "2027-01-02T05:00:32.665024+00:00"
+      "ultima_ejecucion_utc": "2027-01-02T06:00:31.008340+00:00"
     },
     "RedGol": {
       "fallos_consecutivos": 0,
       "ultimo_conteo": 81,
       "ultimo_error": null,
-      "ultima_ejecucion_utc": "2027-01-02T05:00:32.665024+00:00"
+      "ultima_ejecucion_utc": "2027-01-02T06:00:31.008340+00:00"
     }
   }
 }
